@@ -9,15 +9,22 @@ import {
   isLiveOn,
   isOnBattery,
   isSourcesFault,
+  lendLive,
   mayRestart,
   pictureSize,
   planFor,
   POWER,
+  pulseLive,
   readOutput,
+  renewLive,
   RESTARTS,
   STILL_SETTLE_MS,
+  stopLive,
+  wantLive,
 } from './live'
-import type { Plan } from './live'
+import { register } from './register'
+import type { LiveDollar, Plan } from './live'
+import type { HelperMood } from '../types'
 
 describe('what the helper prints', () => {
   test('of several waiting frames, the newest counts', () => {
@@ -61,15 +68,18 @@ describe('power', () => {
   const calm = { mood: 'idle', quietMs: 0, focus: 'focused', battery: false, still: false } as const
 
   test('30 while something happens, 15 when idle', () => {
-    for (const mood of ['thinking', 'working', 'worry', 'happy'] as const) {
+    for (const mood of ['thinking', 'working read', 'working search', 'working edit', 'working run', 'worry', 'nod', 'happy'] as const) {
       expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 30, budget: POWER.mainsBudgetMs, paused: false })
     }
     expect(planFor(calm).fps).toBe(15)
   })
 
-  test('idle for 45 s pauses; a mood that lasts never does', () => {
-    expect(planFor({ ...calm, quietMs: 44_999 }).paused).toBe(false)
-    expect(planFor({ ...calm, quietMs: 45_000 }).paused).toBe(true)
+  test('idle for 45 s pauses, and so does done; a mood that lasts never does', () => {
+    for (const mood of ['idle', 'done'] as const) {
+      expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 15, budget: POWER.mainsBudgetMs, paused: false })
+      expect(planFor({ ...calm, mood, quietMs: 44_999 }).paused).toBe(false)
+      expect(planFor({ ...calm, mood, quietMs: 45_000 }).paused).toBe(true)
+    }
     expect(planFor({ ...calm, mood: 'thinking', quietMs: 600_000 }).paused).toBe(false)
   })
 
@@ -83,25 +93,37 @@ describe('power', () => {
     expect(planFor({ ...asked, focus: 'blurred', quietMs: 20_000 })).toMatchObject({ fps: 10, paused: true })
   })
 
+  test('a command that runs on gets 15 after 5 s, and he never freezes in front of the person', () => {
+    const running = { ...calm, mood: 'working run' } as const
+    expect(planFor({ ...running, quietMs: 4999 }).fps).toBe(30)
+    expect(planFor({ ...running, quietMs: 5000 }).fps).toBe(15)
+    for (const focus of ['focused', 'unknown'] as const) {
+      expect(planFor({ ...running, focus, quietMs: 3_600_000 })).toMatchObject({ fps: 15, paused: false })
+    }
+    expect(planFor({ ...running, focus: 'blurred', quietMs: 19_999 })).toMatchObject({ fps: 10, paused: false })
+    expect(planFor({ ...running, focus: 'blurred', quietMs: 20_000 })).toMatchObject({ fps: 10, paused: true })
+    expect(planFor({ ...calm, mood: 'working edit', quietMs: 19_000 }).fps).toBe(30)
+  })
+
   test('a blurred window gets 10, and pauses after 20 s of idle', () => {
     const away = { ...calm, focus: 'blurred' } as const
-    expect(planFor({ ...away, mood: 'working' })).toMatchObject({ fps: 10, paused: false })
-    expect(planFor({ ...away, mood: 'working', quietMs: 60_000 }).paused).toBe(false)
+    expect(planFor({ ...away, mood: 'working edit' })).toMatchObject({ fps: 10, paused: false })
+    expect(planFor({ ...away, mood: 'working edit', quietMs: 60_000 }).paused).toBe(false)
     expect(planFor({ ...away, quietMs: 19_999 }).paused).toBe(false)
     expect(planFor({ ...away, quietMs: 20_000 }).paused).toBe(true)
   })
 
   test('a terminal that does not tell its focus counts as focused', () => {
-    expect(planFor({ ...calm, mood: 'working', focus: 'unknown' }).fps).toBe(30)
+    expect(planFor({ ...calm, mood: 'working run', focus: 'unknown' }).fps).toBe(30)
   })
 
   test('on battery at most 15, with less GPU time', () => {
-    expect(planFor({ ...calm, mood: 'working', battery: true })).toMatchObject({ fps: 15, budget: 8 })
-    expect(planFor({ ...calm, mood: 'working', battery: true, focus: 'blurred' }).fps).toBe(10)
+    expect(planFor({ ...calm, mood: 'working run', battery: true })).toMatchObject({ fps: 15, budget: 8 })
+    expect(planFor({ ...calm, mood: 'working run', battery: true, focus: 'blurred' }).fps).toBe(10)
   })
 
   test('with less motion every mood stops once he has settled into it', () => {
-    const still = { ...calm, mood: 'working', still: true } as const
+    const still = { ...calm, mood: 'working run', still: true } as const
     expect(planFor(still).paused).toBe(false)
     expect(planFor({ ...still, quietMs: STILL_SETTLE_MS }).paused).toBe(false) // the frame is shown from here on
     expect(planFor({ ...still, quietMs: STILL_SETTLE_MS * 2 }).paused).toBe(true)
@@ -121,7 +143,7 @@ describe('commands', () => {
 
   test('only what changed is said', () => {
     expect(commandsFor(before, before)).toBe('')
-    expect(commandsFor(before, { ...before, mood: 'working', fps: 30 })).toBe('mood working\nfps 30\n')
+    expect(commandsFor(before, { ...before, mood: 'working read', fps: 30 })).toBe('mood working read\nfps 30\n')
     expect(commandsFor(before, { ...before, width: 200, height: 180 })).toBe('size 200 180\n')
     expect(commandsFor(before, { ...before, budget: 8 })).toBe('budget 8\n')
   })
@@ -272,10 +294,16 @@ const setUp = (on: On, options: Options = {}) => {
   const files = new Map(Object.entries(options.files ?? {}).map(([name, days]) => [`${DATA}/${name}`, NOW - days * DAY]))
   const seen = {
     cwd: SESSION.cwd as string,
+    // what the session is doing, and what the end of a turn waits for
+    info: async (): Promise<unknown> => ({ status: 'busy' }),
+    ending: undefined as Promise<void> | undefined,
     session: 's1',
     /** The nth look at the directory from now on waits. */
     holds: undefined as { nth: number; until: Promise<void> } | undefined,
     isPipeBroken: false,
+    /** Commands to the helper that are lost, as when Claude Code aborts the draw they came from. */
+    losses: 0,
+    sends: 0,
     isCellSlow: false,
     battery: 'AC',
     source: 'source',
@@ -317,7 +345,7 @@ const setUp = (on: On, options: Options = {}) => {
     return answer(seen.cwd)
   })
   on('session.id', () => answer(seen.session))
-  on('session.info', () => answer({ state: { status: 'busy' } }) as never)
+  on('session.info', async () => answer({ state: await seen.info() }) as never)
   on('session.state', (_, e) => ({ status: e.status }))
   on('session.machine', () =>
     answer({ sysname: options.sysname ?? 'Darwin', machine: 'arm64', release: '27', packageManagers: [], runtimes: [] }))
@@ -422,6 +450,11 @@ const setUp = (on: On, options: Options = {}) => {
   })
   on('process.send', (_, e) => {
     const helper = byToken(e.token)
+    seen.sends++
+    if (seen.losses > 0) {
+      seen.losses--
+      throw new Error('$.process(/usr/bin/env) aborted')
+    }
     helper.told.push(...e.text.split('\n').filter(line => line !== ''))
     if (e.text === 'quit\n') helper.exit(0)
     return answer(undefined)
@@ -522,12 +555,752 @@ test('the bubble and the helper have the same mood, and no built-in picture come
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await settle()
   expect(await ui.find({ type: 'Text', text: /run run: ls/ })).toBeTruthy() // looking draws it again
-  expect(seen.helper().told.slice(-1)).toEqual(['mood working'])
+  expect(seen.helper().told.slice(-1)).toEqual(['mood working run'])
   await pass(21_000) // the mood runs out, though nothing wrote that
   expect(await ui.find({ type: 'Text', text: /run run: ls/ })).toBeTruthy() // his words stay while the turn runs
-  expect(seen.helper().told.slice(-2)).toEqual(['mood idle', 'fps 15'])
+  expect(seen.helper().told.slice(-2)).toEqual(['mood working run', 'fps 15']) // still at work, only calmer
   expect(seen.pictures.filter(file => file.endsWith('.png'))).toEqual([])
 })
+
+// ---- a command that is lost ----
+
+// Two `$` as Claude Code gives them: calls of one that was superseded are aborted, those in flight as well as new ones.
+const world = () => {
+  const helpers: ReturnType<typeof fakeHelper>[] = []
+  const calls: string[] = []
+  const log: string[] = []
+  const waits: { send?: Promise<void>; exists?: Promise<void>; close?: Promise<void> } = {}
+  const stored = new Map<string, { value: unknown; version: number }>()
+  const has = { program: true }
+  let time = NOW
+  const ticks: (() => void)[] = []
+  const dollar = (name: string) => {
+    let supersede = () => {}
+    let isEnded = false
+    const end = new Promise<never>((_, reject) => {
+      supersede = () => {
+        isEnded = true
+        reject(new Error('HooksError: rocky-buddy: $.process(/usr/bin/env) aborted'))
+      }
+    })
+    end.catch(() => {})
+    const op = <A extends unknown[], R>(what: string, does: (...args: A) => R | Promise<R>) => async (...args: A) => {
+      calls.push(`${name} ${what}`)
+      if (isEnded) return end
+      return Promise.race([end, Promise.resolve().then(() => does(...args))])
+    }
+    const answers = (argv: readonly string[]) => ({ exitCode: 0, stdout: argv.includes('batt') ? 'AC' : '77', stderr: '' })
+    const $ = {
+      plugin: { root: '/plugin' },
+      state: {
+        get: op('state', ({ key }: { key: string }) => stored.get(key) ?? { value: undefined, version: 0 }),
+        set: op('set', ({ key }: { key: string }, value: unknown) => {
+          const version = (stored.get(key)?.version ?? 0) + 1
+          stored.set(key, { value, version })
+          return { isSet: true, version }
+        }),
+      },
+      settings: { read: op('settings', () => false) },
+      env: { get: op('env', () => HOME) },
+      session: {
+        machine: op('machine', () => ({ sysname: 'Darwin', machine: 'arm64' })),
+        cwd: op('cwd', () => SESSION.cwd),
+        id: op('id', () => 's1'),
+        info: op('info', () => ({ status: 'idle' })),
+      },
+      command: { register: op('command', () => ({})) },
+      tool: { register: op('tool', () => ({})) },
+      clock: { now: op('now', () => time), sleep: op('sleep', () => {}), after: () => ({ cancel: () => {} }),
+        every: (_: number, tick: () => void) => {
+          calls.push(`${name} every`)
+          if (isEnded) throw new Error('HooksError: rocky-buddy: $.clock.every aborted')
+          ticks.push(tick)
+          return { cancel: () => void (ticks.includes(tick) && ticks.splice(ticks.indexOf(tick), 1)) }
+        },
+      },
+      fs: {
+        list: op('list', () => []),
+        read: op('read', () => ''),
+        exists: op('exists', async () => {
+          await waits.exists
+          return has.program
+        }),
+        remove: op('remove', () => {}),
+        rename: op('rename', () => {}),
+        stat: op('stat', () => undefined),
+      },
+      ui: {
+        log: (text: string) => void log.push(text), blit: op('blit', () => ({})),
+        open: op('show', () => ({})), close: op('hide', () => ({})),
+      },
+      process: {
+        hookEnv: op('hookEnv', () => ({ CLAUDE_PLUGIN_DATA: DATA, CLAUDE_PID: '77' })),
+        run: op('run', (argv: readonly string[]) => answers(argv)),
+        open: op('open', ({ argv }: { argv: string[] }) => {
+          helpers.push(fakeHelper(argv))
+          return { token: helpers.length - 1 }
+        }),
+        read: op('pipe', ({ token }: { token: number }) => helpers[token]?.read()),
+        send: op('send', async ({ token, text }: { token: number; text: string }) => {
+          await waits.send
+          helpers[token]?.told.push(...text.trim().split('\n'))
+          if (text === 'quit\n') helpers[token]?.exit(0)
+        }),
+        close: op('close', async ({ token }: { token: number }) => {
+          await waits.close
+          helpers[token]?.exit(null)
+        }),
+      },
+    }
+    return { $: $ as unknown as LiveDollar, supersede }
+  }
+  const side = { allowed: async () => true, onShown: () => {}, onLost: () => {} }
+  const stamp = async ($: LiveDollar) => {
+    time += 415
+    await pulseLive($, time)
+    await settle()
+  }
+  // The hooks of the pane's side, each called with a `$` of the test's choice.
+  type Hook = ($: LiveDollar, e: unknown, next: (e: unknown) => Promise<unknown>) => Promise<unknown>
+  const hooks = new Map<string, Hook>()
+  const plug = () => {
+    const on = (event: string, ...rest: unknown[]) => {
+      if (rest.length === 1) hooks.set(event, rest[0] as Hook)
+      return { catch: () => {} }
+    }
+    register(on as unknown as On, {} as never)
+  }
+  const raise = async (event: string, $: LiveDollar, e: unknown) => {
+    await hooks.get(event)?.($, e, async () => ({ result: {} }))
+    await settle()
+  }
+  const pass = async (ms: number) => {
+    time += ms
+    for (let i = 0; i < 5; i++) {
+      for (const tick of [...ticks]) tick()
+      await settle()
+    }
+  }
+  return { helpers, calls, log, waits, has, ticks, dollar, side, stamp, plug, raise, pass }
+}
+const wants = (mood: HelperMood) => wantLive({ mood, change: mood, size: { width: 384, height: 340 } })
+
+test('nothing of the helper hangs on a draw: all its calls are made with the ticker\'s `$`', async () => {
+  const w = world()
+  const ticker = w.dollar('ticker')
+  lendLive(ticker.$, w.side)
+  wants('idle')
+  await settle()
+  await w.stamp(ticker.$)
+  wants('waiting')
+  await settle()
+  expect(w.helpers).toHaveLength(1)
+  expect(w.helpers[0]?.told).toContain('mood waiting') // at once, with no stamp in between
+  expect(w.calls.filter(call => !call.startsWith('ticker '))).toEqual([])
+  // Nothing was lost, so nothing is said twice.
+  const said = w.helpers[0]?.told.length
+  wants('waiting')
+  await w.stamp(ticker.$)
+  await w.stamp(ticker.$)
+  expect(w.helpers[0]?.told).toHaveLength(said ?? 0)
+  await stopLive(ticker.$)
+  renewLive()
+})
+
+test('a mood that fails late, after a newer one arrived, does not come back', async () => {
+  const w = world()
+  const ticker = w.dollar('ticker')
+  lendLive(ticker.$, w.side)
+  wants('idle')
+  await settle()
+  await w.stamp(ticker.$)
+  const told = () => w.helpers[0]?.told ?? []
+  const before = told().length
+  let fail = () => {}
+  w.waits.send = new Promise((_, reject) => (fail = () => reject(new Error('$.process(/usr/bin/env) aborted'))))
+  wants('waiting')
+  await settle()
+  w.waits.send = undefined
+  wants('working run') // newer, and it arrives
+  await settle()
+  fail()
+  await settle()
+  expect(told().slice(before)).toEqual(['mood working run'])
+  // What the lost one also said is made good, with the mood of now.
+  await w.stamp(ticker.$)
+  expect(told().slice(before + 1)).toEqual(['resume', 'mood working run', 'fps 30', 'budget 12', 'size 384 340'])
+  await w.stamp(ticker.$)
+  expect(told()).toHaveLength(before + 6)
+  await stopLive(ticker.$)
+  renewLive()
+})
+
+test('a helper whose reader was aborted is closed with the `$` of the next ticker, and a new one starts', async () => {
+  const w = world()
+  const first = w.dollar('first')
+  lendLive(first.$, w.side)
+  wants('idle')
+  await settle()
+  await w.stamp(first.$)
+  const second = w.dollar('second')
+  lendLive(second.$, w.side)
+  first.supersede()
+  await settle()
+  expect(w.helpers[0]?.isOver).toBe(true)
+  wants('waiting')
+  await settle()
+  await w.stamp(second.$)
+  expect(w.helpers).toHaveLength(2)
+  expect(w.helpers[1]?.told).toContain('mood waiting')
+  await stopLive(second.$)
+  renewLive()
+})
+
+test('a helper that nobody could close is closed by the next ticker, before a new one starts', async () => {
+  const w = world()
+  const first = w.dollar('first')
+  lendLive(first.$, w.side)
+  wants('idle')
+  await settle()
+  await w.stamp(first.$)
+  first.supersede() // its reader ends, and it cannot close it either
+  await settle()
+  expect(w.helpers[0]?.isOver).toBe(false)
+  const slow = later()
+  w.waits.close = slow.promise
+  const second = w.dollar('second')
+  lendLive(second.$, w.side)
+  wants('waiting')
+  await settle()
+  expect(w.helpers).toHaveLength(1) // the first one still holds the folder
+  slow.go()
+  await settle()
+  await w.stamp(second.$)
+  expect(w.helpers.map(helper => helper.isOver)).toEqual([true, false])
+  // Closed once is enough.
+  const closes = () => w.calls.filter(call => call.endsWith(' close')).length
+  const before = closes()
+  lendLive(second.$, w.side)
+  await settle()
+  expect(closes()).toBe(before)
+  await stopLive(second.$)
+  renewLive()
+})
+
+test('a helper that ends with a hook that was interrupted is closed all the same', async () => {
+  const w = world()
+  const ticker = w.dollar('ticker')
+  lendLive(ticker.$, w.side)
+  wants('idle')
+  await settle()
+  await w.stamp(ticker.$)
+  const hook = w.dollar('hook')
+  hook.supersede()
+  await stopLive(hook.$)
+  expect(w.helpers[0]?.isOver).toBe(true)
+  renewLive()
+})
+
+for (const [what, output] of [['', ''], [' that had said something', 'warning: unused variable']] as const) {
+  test(`a build${what || ' that was silent'} and was aborted is ended, and the next draw builds again`, async () => {
+    const w = world()
+    w.has.program = false
+    const first = w.dollar('first')
+    lendLive(first.$, w.side)
+    wants('idle')
+    await settle()
+    expect(w.helpers[0]?.argv.some(word => word.endsWith('build.sh'))).toBe(true)
+    if (output) w.helpers[0]?.say({ stream: 'stderr', text: output })
+    await settle()
+    first.supersede()
+    await settle()
+    const second = w.dollar('second')
+    lendLive(second.$, w.side)
+    wants('idle')
+    await settle()
+    expect(w.helpers[0]?.isOver).toBe(true)
+    expect(w.helpers[1]?.argv.some(word => word.endsWith('build.sh'))).toBe(true)
+    w.helpers[1]?.exit(0)
+    await settle()
+    expect(w.helpers).toHaveLength(3)
+    expect(w.log).toEqual([])
+    await stopLive(second.$)
+    renewLive()
+  })
+}
+
+test('the ticker, and all it lends, has the `$` of the session\'s start, whichever hook starts it', async () => {
+  const w = world()
+  w.plug()
+  const start = w.dollar('start')
+  await w.raise('session.start', start.$, SESSION)
+  wants('idle')
+  await settle()
+  const tool = w.dollar('tool')
+  w.ticks.length = 0 // the ticker is lost
+  await w.pass(5000)
+  await w.raise('tool.call', tool.$, { tool: 'Bash', command: 'ls' })
+  tool.supersede()
+  await settle()
+  expect(w.calls.filter(call => call.endsWith(' every')).length).toBeGreaterThan(1)
+  expect(w.calls.filter(call => /every|open|pipe|send/.test(call) && !call.startsWith('start '))).toEqual([])
+  // It goes on after the person interrupted that call, and asks for the folder at each stamp.
+  w.calls.length = 0
+  await w.pass(415)
+  expect(w.calls).toContain('start cwd')
+  expect(w.helpers.map(helper => helper.isOver)).toEqual([false])
+  await stopLive(start.$)
+  renewLive()
+})
+
+test('should the `$` of the session\'s start have ended, the hook\'s own does', async () => {
+  const w = world()
+  w.plug()
+  const start = w.dollar('start')
+  await w.raise('session.start', start.$, SESSION)
+  start.supersede()
+  w.ticks.length = 0
+  await w.pass(5000)
+  await w.raise('tool.call', w.dollar('tool').$, { tool: 'Bash', command: 'ls' })
+  expect(w.calls).toContain('tool every')
+  expect(w.ticks).toHaveLength(1)
+  const last = w.dollar('last')
+  await stopLive(last.$)
+  renewLive()
+})
+
+test('a start that was aborted is no reason to give up: the next draw starts him', async () => {
+  const w = world()
+  const first = w.dollar('first')
+  lendLive(first.$, w.side)
+  w.waits.exists = new Promise(() => {})
+  wants('idle')
+  await settle()
+  first.supersede()
+  await settle()
+  expect(w.helpers).toHaveLength(0)
+  w.waits.exists = undefined
+  const second = w.dollar('second')
+  lendLive(second.$, w.side)
+  wants('idle')
+  await settle()
+  await settle()
+  expect(w.helpers).toHaveLength(1)
+  expect(w.log.filter(line => line.includes('no live Rocky'))).toEqual([])
+  await stopLive(second.$)
+  renewLive()
+})
+
+test('a mood that was lost is told with the next stamp, and with it all the rest', async ($, on) => {
+  const seen = setUp(on)
+  const { ui, pass } = await open($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await settle()
+  await ui.find({ type: 'Image' })
+  await settle()
+  const before = seen.helper().told.length
+  seen.losses = 1
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await settle()
+  await ui.find({ type: 'Image' })
+  await settle()
+  expect(seen.losses).toBe(0)
+  await pass(415)
+  expect(seen.helper().told.slice(before)).toEqual(['resume', 'mood waiting', 'fps 30', 'budget 12', 'size 384 340'])
+  // Once is enough.
+  await pass(3000)
+  expect(seen.helper().told.slice(before + 5)).toEqual([])
+})
+
+test('a pause that was lost is told again, last', async ($, on) => {
+  const seen = setUp(on)
+  const { pass } = await open($, seen)
+  await pass(43_000)
+  const before = seen.helper().told.length
+  seen.losses = 1
+  await pass(4000)
+  expect(seen.helper().told.slice(before)).toEqual(['mood idle', 'fps 15', 'budget 12', 'size 384 340', 'pause'])
+})
+
+test('a helper that takes nothing any more is not told for ever, and not noted for each time', async ($, on) => {
+  const seen = setUp(on)
+  const { ui, pass } = await open($, seen)
+  const log = seen.log.length
+  const before = seen.sends
+  seen.losses = Infinity
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await settle()
+  await ui.find({ type: 'Image' })
+  await pass(20_000)
+  expect(seen.sends - before).toBeLessThan(16)
+  expect(seen.log).toHaveLength(log)
+  // It listens again: the next news brings all of it.
+  seen.losses = 0
+  await call($, 'Edit', { file_path: 'a.ts' })
+  await settle()
+  await ui.find({ type: 'Image' })
+  await pass(830)
+  expect(seen.helper().told.slice(-5)).toEqual(['resume', 'mood working edit', 'fps 30', 'budget 12', 'size 384 340'])
+})
+
+// ---- which of his moods the helper is told ----
+
+const MSG = { role: 'user', text: 'hi', toolUses: [] }
+
+// A session with an open pane and a running turn; `told` looks at the pane and answers every mood since the last look.
+const posing = async ($: Engine, on: On, turn = true) => {
+  let agents = 0
+  on('agent.spawn', () => ({ model: 'm', agentId: `a${++agents}` }) as never)
+  on('session.compact', () => ({ messages: [MSG] }) as never)
+  on('turn.complete', async () => {
+    await seen.ending
+    return { text: '' }
+  })
+  const seen = setUp(on)
+  const { ui, pass } = await open($, seen)
+  if (turn) await $.turn.start({ text: 'go', turnId: 't1' })
+  let read = 0
+  const told = async () => {
+    for (let i = 0; i < 4; i++) await settle()
+    await ui.find({ type: 'Image' })
+    await settle()
+    const lines = seen.helper().told.filter(line => line.startsWith('mood '))
+    const fresh = lines.slice(read).map(line => line.slice('mood '.length))
+    read = lines.length
+    return fresh
+  }
+  const says = async (line: RegExp) => Boolean(await ui.find({ type: 'Text', text: line }))
+  await told()
+  return { seen, ui, pass, told, says }
+}
+const call = ($: Engine, tool: string, input: Record<string, unknown> = {}) => $.tool.call({ tool, ...input } as never)
+const face = ($: Engine, mood: string, line = '') => call($, 'mcp__rocky-buddy__rocky_mood', { mood, line })
+const ends = ($: Engine, reason = 'answer') =>
+  $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: reason === 'aborted', reason } as never)
+const agentEnds = ($: Engine, answer = 'Status: DONE') =>
+  $.turn.complete({ turnId: 'sub', agentId: 'a1', answer, durationMs: 1, isAborted: false, reason: 'answer' } as never)
+const spawns = ($: Engine) => $.agent.spawn({ prompt: 'p', subagentType: 'planner', description: 'd', background: true } as never)
+
+for (const [kind, tools] of Object.entries({
+  read: ['Read', 'WebFetch', 'NotebookRead', 'ListMcpResourcesTool', 'ReadMcpResourceTool'],
+  search: ['Grep', 'Glob', 'WebSearch', 'ToolSearch'],
+  edit: ['Edit', 'Write', 'NotebookEdit'],
+  run: ['Bash', 'Agent', 'Task', 'mcp__neon__run_sql', 'Nobody knows', 'constructor'],
+})) {
+  test(`the helper is told what kind of work it is: ${kind}`, async ($, on) => {
+    const { told } = await posing($, on)
+    for (const tool of tools) {
+      await $.turn.start({ text: 'go', turnId: 't1' })
+      await told()
+      await call($, tool, { command: 'cat /etc/secret', file_path: '/etc/secret' })
+      expect(await told()).toEqual([`working ${kind}`])
+    }
+  })
+}
+
+test('the kind stays with the words of a call: over a failure, and after an answer', async ($, on) => {
+  const { told, pass } = await posing($, on)
+  await call($, 'Edit', { file_path: 'a.ts' })
+  expect(await told()).toEqual(['working edit'])
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  expect(await told()).toEqual(['waiting'])
+  await pass(5000)
+  await $.session.state({ status: 'busy' })
+  expect(await told()).toEqual(['working edit'])
+  await face($, 'worry', 'hmm odd')
+  expect(await told()).toEqual(['worry'])
+})
+
+test('a kind that is none of the four is never passed on', async ($, on) => {
+  const mood = {
+    mood: 'working', detail: 'x', gen: 0, until: 1e15, friendStarts: [], waiting: '', rest: 'turn', says: false,
+    work: 'run\nquit', atEnd: false,
+  }
+  const seen = setUp(on)
+  on('state.get', { plugin: 'rocky-buddy', key: 'mood' }, () => ({ value: { version: 1, value: { shape: 'mood-9', value: mood } } }) as never)
+  await $.command.run({ command: 'rocky', args: '' } as never) // starts the ticker
+  const ui = await $.ui.mount(PANE)
+  await settle()
+  await ui.find({ type: 'Image' })
+  expect(seen.helper().told.filter(line => /mood|quit/.test(line))).toEqual(['mood working run'])
+})
+
+test('friends that are counted are work of the kind run', async ($, on) => {
+  const { told, says, pass } = await posing($, on, false)
+  await call($, 'Edit', { file_path: 'a.ts' })
+  expect(await told()).toEqual(['working edit'])
+  await spawns($)
+  await pass(21_000) // the edit has run out, the friend has not
+  expect(await told()).toEqual(['working run'])
+  expect(await says(/friends: 1 working/)).toBe(true)
+})
+
+for (const [what, play, first, ms] of [
+  ['an edit', ($: Engine) => call($, 'Edit', { file_path: 'a.ts' }), 'working edit', 21_000],
+  ['a failure', ($: Engine) => face($, 'worry'), 'worry', 31_000],
+  ['good news', ($: Engine) => face($, 'happy'), 'nod', 7000],
+] as const) {
+  test(`${what} that has run out in the middle of a turn leaves him at work, not idle`, { timeoutMs: 20_000 }, async ($, on) => {
+    const { told, pass } = await posing($, on)
+    await play($)
+    expect(await told()).toEqual([first])
+    await pass(ms)
+    expect(await told()).toEqual(['working run'])
+  })
+}
+
+test('nor does a long silence, or a face set to idle', { timeoutMs: 20_000 }, async ($, on) => {
+  const { told, pass, says } = await posing($, on)
+  await face($, 'idle')
+  expect(await told()).toEqual(['working run'])
+  expect(await says(/hmm hmm hmm/)).toBe(true)
+  await $.turn.start({ text: 'go', turnId: 't2' })
+  expect(await told()).toEqual(['thinking'])
+  await pass(121_000)
+  expect(await told()).toEqual(['working run'])
+})
+
+test('a long command is never frozen in front of the person', { timeoutMs: 20_000 }, async ($, on) => {
+  const { seen, pass } = await posing($, on)
+  await call($, 'Bash', { command: 'make' })
+  await pass(90_000)
+  expect(seen.helper().told).not.toContain('pause')
+  expect(seen.helper().told.slice(-1)).toEqual(['fps 15'])
+})
+
+for (const [what, play] of [
+  ['tests that pass', ($: Engine) => call($, 'Bash', { command: 'pytest' })],
+  ['a commit', ($: Engine) => call($, 'Bash', { command: 'git commit' })],
+  ['a push', ($: Engine) => call($, 'Bash', { command: 'git push' })],
+  ['a merge', ($: Engine) => call($, 'Bash', { command: 'gh pr merge 1' })],
+  ['a finished agent', async ($: Engine) => {
+    await spawns($)
+    await agentEnds($)
+  }],
+  ['a face the assistant sets', ($: Engine) => face($, 'happy', 'fix good good')],
+  ['a compaction', ($: Engine) => $.session.compact({ trigger: 'auto', messages: [MSG] } as never)],
+] as [string, ($: Engine) => Promise<unknown>][]) {
+  test(`${what} in the middle of a turn: a nod, no cheer`, async ($, on) => {
+    const { told } = await posing($, on)
+    await play($)
+    const moods = await told()
+    expect(moods.slice(-1)).toEqual(['nod'])
+    expect(moods).not.toContain('happy')
+  })
+}
+
+test('an answered turn: happy, then done until the next prompt', { timeoutMs: 20_000 }, async ($, on) => {
+  const { seen, told, pass } = await posing($, on)
+  await ends($)
+  expect(await told()).toEqual(['happy'])
+  await pass(5000)
+  expect(await told()).toEqual(['done'])
+  await pass(47_000)
+  expect(await told()).toEqual([])
+  expect(seen.helper().told.slice(-1)).toEqual(['pause'])
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  expect(await told()).toEqual(['thinking'])
+})
+
+test('good news after the turn is a nod, and then he is done again', async ($, on) => {
+  const { told, pass } = await posing($, on)
+  await spawns($)
+  await ends($)
+  await pass(5000)
+  await told()
+  await agentEnds($)
+  expect((await told()).slice(-1)).toEqual(['nod'])
+  await pass(5000)
+  expect(await told()).toEqual(['done'])
+  await $.session.compact({ trigger: 'manual', messages: [MSG] } as never)
+  expect(await told()).toEqual(['nod'])
+})
+
+test('a reload after an answered turn is done at once', async ($, on) => {
+  const { told } = await posing($, on)
+  await ends($)
+  expect(await told()).toEqual(['happy'])
+  await $.session.start(SESSION)
+  expect(await told()).toEqual(['done'])
+})
+
+for (const [reason, first] of [['aborted', 'idle'], ['error', 'worry']] as const) {
+  test(`a turn that ended by ${reason} is not done`, { timeoutMs: 20_000 }, async ($, on) => {
+    const { told, pass } = await posing($, on)
+    await ends($, reason)
+    expect(await told()).toEqual([first])
+    await pass(21_000)
+    expect((await told()).filter(mood => mood !== 'idle')).toEqual([])
+  })
+}
+
+test('before any turn he is idle', async ($, on) => {
+  const { seen, told } = await posing($, on, false)
+  expect(await told()).toEqual([])
+  expect(seen.helper().told.filter(line => line.startsWith('mood '))).toEqual([])
+})
+
+test('a turn that ends on a person\'s no is not done', async ($, on) => {
+  on('tool.check', (_, e) => ({ decision: e.approver === 'person' ? 'ask' : 'allow' }) as never)
+  on('tool.call', { tool: 'WebFetch' }, async () => {
+    await $.tool.check({ tool: 'WebFetch', input: {}, approver: 'person', tool_use_id: 'x' } as never)
+    await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+    return { result: {}, isError: true } as never
+  })
+  const { told, pass, says } = await posing($, on)
+  await call($, 'WebFetch', { tool_use_id: 'x' })
+  await $.session.state({ status: 'busy' })
+  await told()
+  expect(await says(/okay: you said no/)).toBe(true)
+  await ends($)
+  await pass(5000)
+  const moods = await told()
+  expect(moods.slice(-1)).toEqual(['idle'])
+  expect(moods.filter(mood => mood === 'happy' || mood === 'done')).toEqual([])
+})
+
+for (const left of [5000, 500]) {
+  test(`a happy face of the assistant that holds at the end (${left} ms left) cheers once, with its words`, async ($, on) => {
+    const { seen, told, pass, says } = await posing($, on)
+    await face($, 'happy', 'fix good good')
+    expect(await told()).toEqual(['nod'])
+    await seen.clock.advance(6000 - left)
+    await ends($)
+    expect(await told()).toEqual(['happy'])
+    expect(await says(/fix good good/)).toBe(true)
+    await pass(3000)
+    expect(await told()).toEqual([])
+    expect(await says(/fix good good/)).toBe(true)
+    await pass(3000)
+    expect(await told()).toEqual(['done'])
+  })
+}
+
+test('an agent that works on under that face takes no cheer from it', async ($, on) => {
+  const { told } = await posing($, on)
+  await face($, 'happy', 'fix good good')
+  await ends($)
+  expect((await told()).slice(-1)).toEqual(['happy'])
+  await call($, 'Bash', { command: 'ls', agentId: 'a1' })
+  expect(await told()).toEqual([])
+})
+
+for (const reason of ['aborted', 'error']) {
+  test(`a happy face of the assistant does not cheer at a turn that ended by ${reason}`, async ($, on) => {
+    const { told } = await posing($, on)
+    await face($, 'happy', 'fix good good')
+    await told()
+    await ends($, reason)
+    expect(await told()).toEqual([])
+  })
+}
+
+for (const mood of ['working', 'thinking']) {
+  for (const [reason, first, last] of [
+    ['answer', 'happy', 'done'],
+    ['aborted', 'idle', undefined],
+    ['error', 'worry', 'idle'],
+  ] as const) {
+    test(`a ${mood} face of the assistant gives way at a turn that ended by ${reason}`, { timeoutMs: 20_000 }, async ($, on) => {
+      const { told, pass } = await posing($, on)
+      await face($, mood, 'hmm odd')
+      await told()
+      await ends($, reason)
+      expect(await told()).toEqual([first])
+      await pass(21_000)
+      expect(await told()).toEqual(last ? [last] : [])
+    })
+  }
+}
+
+test('a turn whose end comes late does not end the next one', async ($, on) => {
+  let finish: () => void = () => {}
+  const { seen, told, says } = await posing($, on)
+  seen.ending = new Promise<void>(resolve => (finish = resolve))
+  const end = ends($)
+  await settle()
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await call($, 'Edit', { file_path: 'a.ts' })
+  expect(await told()).toEqual(['working edit'])
+  finish()
+  await end
+  expect(await told()).toEqual([])
+  expect(await says(/edit edit/)).toBe(true)
+})
+
+// The turn ends where Rocky may not be, so he does not hear of it, and is back before the session is idle.
+const endsUnseen = async ($: Engine, seen: ReturnType<typeof setUp>) => {
+  seen.cwd = '/Users/test/Projects/work/x'
+  await ends($)
+  seen.cwd = SESSION.cwd
+  await $.command.run({ command: 'rocky', args: '' } as never)
+  await settle()
+}
+
+for (const overtaken of [false, true]) {
+  test(`an idle event ends a turn also where the state cannot be read${overtaken ? ', but not the next turn' : ''}`, async ($, on) => {
+    let fail: () => void = () => {}
+    const failing = new Promise<void>(resolve => (fail = resolve))
+    const { seen, ui, pass } = await posing($, on)
+    await call($, 'Bash', { command: 'make' })
+    await endsUnseen($, seen)
+    seen.info = async () => {
+      await failing
+      throw new Error('no info')
+    }
+    await $.session.state({ status: 'idle' })
+    if (overtaken) await $.turn.start({ text: 'more', turnId: 't2' })
+    fail()
+    for (let i = 0; i < 4; i++) await settle()
+    if (overtaken) await call($, 'Bash', { command: 'make' })
+    await pass(21_000)
+    await ui.find({ type: 'Image' })
+    await settle()
+    const moods = seen.helper().told.filter(line => line.startsWith('mood '))
+    expect(moods.slice(-1)).toEqual([overtaken ? 'mood working run' : 'mood idle'])
+  })
+}
+
+test('a state that cannot be read, with no event to tell it, leaves an open question open', async ($, on) => {
+  const { seen, told } = await posing($, on)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  expect(await told()).toEqual(['waiting'])
+  seen.info = async () => {
+    throw new Error('no info')
+  }
+  await $.command.run({ command: 'rocky', args: '' } as never)
+  expect(await told()).toEqual([])
+})
+
+test('a turn whose start he missed is known by its first call, until the session is idle', { timeoutMs: 20_000 }, async ($, on) => {
+  const { seen, told, pass, says } = await posing($, on, false)
+  await call($, 'Edit', { file_path: 'a.ts' })
+  expect(await told()).toEqual(['working edit'])
+  await pass(21_000)
+  expect(await told()).toEqual(['working run'])
+  expect(await says(/edit edit/)).toBe(true)
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  expect(await told()).toEqual(['idle'])
+})
+
+for (const [what, status, agentId] of [
+  ['a call of an agent after the turn', 'busy', 'a1'],
+  ['a call in a session that is idle', 'idle', undefined],
+] as const) {
+  test(`${what} starts no turn`, async ($, on) => {
+    const { seen, told, pass } = await posing($, on)
+    seen.info = async () => ({ status })
+    await ends($)
+    await pass(5000)
+    expect((await told()).slice(-1)).toEqual(['done'])
+    await $.session.state({ status })
+    await call($, 'Edit', { file_path: 'a.ts', ...(agentId ? { agentId } : {}) })
+    expect(await told()).toEqual(['working edit'])
+    await pass(21_000)
+    expect(await told()).toEqual(['idle'])
+  })
+}
 
 test('it rests after 45 s of idle and wakes at once', async ($, on) => {
   const seen = setUp(on)
@@ -560,7 +1333,7 @@ test('a question left open rests, whatever goes on beneath it, and the answer wa
   await $.session.state({ status: 'busy' })
   await settle()
   await ui.find({ type: 'Image' })
-  expect(seen.helper().told.slice(-3)).toEqual(['resume', 'mood working', 'fps 30'])
+  expect(seen.helper().told.slice(-3)).toEqual(['resume', 'mood working run', 'fps 30'])
 })
 
 test('a write that changes nothing to be seen does not wake him', async ($, on) => {
@@ -590,6 +1363,8 @@ test('on battery it slows down; that is looked up once a minute, and not while i
   await pass(5000)
   expect(looks()).toBe(2)
   expect(seen.helper().told.slice(-2)).toEqual(['fps 15', 'budget 8'])
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' }) // the calls told of a turn: it is over
   await pass(66_000) // idle, and then at rest
   expect(seen.helper().told.slice(-1)).toEqual(['pause'])
   const before = looks()

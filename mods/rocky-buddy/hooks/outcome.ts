@@ -9,9 +9,9 @@ export type Kind = 'test' | 'commit' | 'push' | 'merge'
 export type Outcome = { mood: OwnMood; detail: string; ttl?: number }
 
 export const MAX_COUNT = 9999
-// A line has room for 20 characters (see ROOM in register.tsx). A bigger count
+// A line has room for 19 characters (see ROOM in register.tsx). A bigger count
 // than this leaves out the word `tests`.
-const MAX_COUNT_OF_TESTS = 99
+const MAX_COUNT_OF_TESTS = 9
 // Only the end of a result is looked at: a summary sits there, and a pattern
 // then has a bounded amount of text to chew on (it runs inside a hook).
 const TAIL = 20000
@@ -79,7 +79,7 @@ export const outcomeFor = (
   }
   if (failed) return undefined
   if (kind === 'commit') return { mood: 'happy', detail: 'good good: commit' }
-  if (kind === 'push') return { mood: 'happy', detail: 'good good good: push' }
+  if (kind === 'push') return { mood: 'happy', detail: 'good good: push' }
   if (kind === 'merge') return { mood: 'happy', detail: 'amaze amaze: merged', ttl: 8000 }
   return undefined
 }
@@ -117,10 +117,10 @@ const cut = (name: string, room: number) => (name.length > room ? `${name.slice(
 export const agentOutcome = (type: string, status: AgentStatus): Outcome => {
   switch (status) {
     case 'DONE':
-      return { mood: 'happy', detail: `good: ${cut(type, 9)} done`, ttl: 4000 }
+      return { mood: 'happy', detail: `good: ${cut(type, 8)} done`, ttl: 4000 }
     case 'DONE_WITH_CONCERNS':
-      return { mood: 'worry', detail: `hmm: ${cut(type, 6)} concerns`, ttl: 10000 }
+      return { mood: 'worry', detail: `hmm: ${cut(type, 6)} worries`, ttl: 10000 }
     default:
-      return { mood: 'worry', detail: `worry: ${cut(type, 7)} stuck` }
+      return { mood: 'worry', detail: `worry: ${cut(type, 6)} stuck` }
   }
 }

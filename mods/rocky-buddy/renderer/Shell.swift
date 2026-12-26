@@ -9,6 +9,12 @@ enum Camera {
   static let right = Vec3(cos(yaw), 0, -sin(yaw))
   static let up = cross(right, forward)
   static let eye = Vec3(0, 0.98, 0) - forward * distance
+
+  /// The lens is focused on the front of his body. When he holds the work stone closer to the camera than that, the
+  /// focus comes along, but not all the way, so his body stays sharp too.
+  static func focus(on stone: Vec3) -> Float {
+    clamp(dot(stone - Camera.eye, Camera.forward) + 0.30, Camera.distance - 1.75, Camera.distance - 0.75)
+  }
 }
 
 /// The space the shell takes up in the world.

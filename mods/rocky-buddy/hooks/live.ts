@@ -6,7 +6,7 @@
 import { read } from 'claude-code'
 import type { Child, EngineInterface, StateDollar, UiBlitArgs, UiBlitResult } from 'claude-code'
 
-import type { Mood } from '../types'
+import type { HelperMood } from '../types'
 
 // ---- the rules ----------------------------------------------------------------
 
@@ -17,6 +17,8 @@ export const POWER = {
   idleFps: 15,
   /** A question to the person is news for this long. Left open after that, it costs what idle does. */
   waitingActiveMs: 5000,
+  /** So is a command that runs on, but he never rests over that in front of the person: it would look stuck. */
+  runningActiveMs: 5000,
   /** The terminal window is not in front. */
   blurredFps: 10,
   /** The most on battery. */
@@ -38,21 +40,26 @@ export const RESTARTS = { max: 3, windowMs: 5 * 60_000 } as const
 export const STILL_SETTLE_MS = 1200
 
 export type Focus = 'focused' | 'blurred' | 'unknown'
-export type Plan = { mood: Mood; fps: number; budget: number; paused: boolean }
+export type Plan = { mood: HelperMood; fps: number; budget: number; paused: boolean }
 type Size = { width: number; height: number }
 
 /** What the helper should do now. `quietMs` is the time since Rocky last changed. */
 export const planFor = (now: {
-  mood: Mood
+  mood: HelperMood
   quietMs: number
   focus: Focus
   battery: boolean
   still: boolean
 }): Plan => {
   const blurred = now.focus === 'blurred'
-  const calm = now.mood === 'idle' || (now.mood === 'waiting' && now.quietMs >= POWER.waitingActiveMs)
+  const isRunning = now.mood === 'working run'
+  const calm =
+    now.mood === 'idle' ||
+    now.mood === 'done' ||
+    (now.mood === 'waiting' && now.quietMs >= POWER.waitingActiveMs) ||
+    (isRunning && now.quietMs >= POWER.runningActiveMs)
   const fps = blurred ? POWER.blurredFps : calm ? POWER.idleFps : POWER.activeFps
-  const rest = blurred ? POWER.blurredPauseMs : POWER.idlePauseMs
+  const rest = blurred ? POWER.blurredPauseMs : isRunning ? Infinity : POWER.idlePauseMs
   return {
     mood: now.mood,
     fps: now.battery ? Math.min(fps, POWER.batteryFps) : fps,
@@ -62,15 +69,15 @@ export const planFor = (now: {
   }
 }
 
-/** The lines that bring the helper from one plan to the next. */
-export const commandsFor = (from: Plan & Size, to: Plan & Size): string =>
+/** The lines that bring the helper from one plan to the next. Where its plan is not known, all are said. */
+export const commandsFor = (from: (Plan & Size) | undefined, to: Plan & Size): string =>
   [
-    from.paused && !to.paused && 'resume',
-    from.mood !== to.mood && `mood ${to.mood}`,
-    from.fps !== to.fps && `fps ${to.fps}`,
-    from.budget !== to.budget && `budget ${to.budget}`,
-    (from.width !== to.width || from.height !== to.height) && `size ${to.width} ${to.height}`,
-    !from.paused && to.paused && 'pause',
+    from?.paused !== false && !to.paused && 'resume',
+    from?.mood !== to.mood && `mood ${to.mood}`,
+    from?.fps !== to.fps && `fps ${to.fps}`,
+    from?.budget !== to.budget && `budget ${to.budget}`,
+    (from?.width !== to.width || from.height !== to.height) && `size ${to.width} ${to.height}`,
+    !from?.paused && to.paused && 'pause',
   ]
     .filter(line => line !== false)
     .map(line => `${line}\n`)
@@ -174,6 +181,11 @@ const MAX_REFUSALS = 8
 const UNDRAWN_MS = 2000
 /** So many frames without a stamp: nobody asks the work guard any more. */
 const MAX_UNWATCHED = 300
+/** So many stamps in a row that could not tell the helper: it is not listening. */
+const MAX_LOSSES = 10
+
+// Claude Code ended the hook that made the call (a draw that a newer one replaced, a turn the person stopped).
+const isAborted = (error: unknown) => /\$\.\w[\w.]*(?:\(.*\))? aborted\b/.test(String(error))
 /** How long the helper may take to leave by itself. */
 const LEAVE_MS = 600
 const BUILD_MS = 5 * 60_000
@@ -197,6 +209,10 @@ type Helper = {
   /** Added to the frame number: no picture of an earlier helper has the same generation. */
   firstGeneration: number
   sent: Plan & Size
+  /** A command was lost, so what the helper does is not known. */
+  isUnsure: boolean
+  /** How many stamps in a row could not tell it. */
+  losses: number
   rest: string
   newest?: FrameLine
   /** When the first frame came. Nothing rests before that. */
@@ -215,7 +231,7 @@ type Home = { data: string; pid: string }
 type Place = Home & { program: string }
 
 /** What a draw of the pane asks for. `change` differs whenever Rocky changed. */
-export type Wanted = { mood: Mood; change: string; size: Size }
+export type Wanted = { mood: HelperMood; change: string; size: Size }
 
 /** What the pane does for the helper. */
 export type PaneSide = {
@@ -229,6 +245,17 @@ export type PaneSide = {
 /** The keyed Image the pictures go to. */
 export const TARGET = { requestId: 'rocky', key: 'rocky' } as const
 
+// What is done with the `$` of the pane's ticker. When a newer draw takes the place of one, Claude Code aborts what
+// that one started with its own `$`: a command to the helper, its start, a build. So a draw only says what it wants.
+type Lent = {
+  start: () => Promise<void>
+  send: (token: Child, text: string) => Promise<void>
+  close: (token: Child) => Promise<unknown>
+  tidy: () => void
+}
+let lent: Lent | undefined
+// Children that could not be closed, because the `$` at hand was aborted. The next ticker does it.
+const unclosed = new Set<Child>()
 let pane: PaneSide | undefined
 let off = false // for the rest of the session
 let wanted: Wanted | undefined
@@ -265,15 +292,35 @@ function note($: LiveDollar, what: string) {
 const quietMs = (h: Helper) =>
   changedAt === undefined || h.startedAt === undefined ? 0 : now - Math.max(changedAt, h.startedAt)
 
-function steer($: LiveDollar) {
+// Ends a child. One that is left open would hold the frames' folder, and no new helper could start.
+async function close($: LiveDollar, token: Child) {
+  try {
+    await $.process.close({ token }).catch(error => (lent ? lent.close(token) : Promise.reject(error)))
+  } catch {
+    unclosed.add(token)
+  }
+}
+
+// Tells the helper what is new. If that is lost, the next stamp tells it everything, as it is by then.
+function steer(isStamp = false) {
   const h = helper
-  if (!h || !wanted) return
+  if (!h || !wanted || !lent) return
   const next = { ...planFor({ mood: wanted.mood, quietMs: quietMs(h), focus, battery, still }), ...wanted.size }
-  const text = commandsFor(h.sent, next)
+  // A helper that takes no more commands is dead, and `listen` hears of that. In case it does not: no more repeating.
+  const from = isStamp && h.isUnsure && h.losses < MAX_LOSSES ? undefined : h.sent
+  const text = commandsFor(from, next)
   if (text === '') return
   h.sent = next
-  // A helper that takes no more commands is dead, and `listen` hears of that.
-  $.process.send({ token: h.token, text }).catch(() => {})
+  if (!from) h.isUnsure = false
+  lent.send(h.token, text).then(
+    () => {
+      h.losses = 0
+    },
+    () => {
+      h.isUnsure = true
+      if (isStamp) h.losses++
+    },
+  )
 }
 
 // Shows the newest frame, and then the one that came meanwhile.
@@ -334,7 +381,7 @@ async function listen($: LiveDollar, h: Helper) {
     }
   } catch (error) {
     complaint = complaint || String(error)
-    await $.process.close({ token: h.token }).catch(() => {}) // nobody would read it any more
+    await close($, h.token) // nobody would read it any more
   }
   if (h !== helper) return
   // It died, or Claude Code is leaving: that ends the helper before `session.end` is heard.
@@ -379,7 +426,7 @@ async function runBuilder($: LiveDollar, token: Child) {
   let complaint = ''
   const limit = $.clock.after(BUILD_MS, () => {
     isLate = true
-    $.process.close({ token }).catch(() => {})
+    void close($, token)
   })
   try {
     for (;;) {
@@ -388,10 +435,11 @@ async function runBuilder($: LiveDollar, token: Child) {
       if ('text' in piece && piece.stream === 'stderr') complaint = (complaint + piece.text).slice(-MAX_COMPLAINT)
     }
   } catch (error) {
+    if (isAborted(error) && !isLate) throw error // whatever it had said: this was no failure
     return { code: isLate ? undefined : null, complaint: complaint || String(error) }
   } finally {
     limit.cancel()
-    await $.process.close({ token }).catch(() => {})
+    await close($, token)
   }
 }
 
@@ -417,7 +465,7 @@ async function build($: LiveDollar, home: Place): Promise<boolean> {
   try {
     const { token } = await $.process.open({ argv: withOnly(variables, command), cwd: data })
     builder = token
-    if (stops !== begun) await $.process.close({ token })
+    if (stops !== begun) await close($, token)
     const { code, complaint } = await runBuilder($, token)
     if (stops !== begun) return false
     if (code !== 0) {
@@ -514,7 +562,7 @@ async function start($: LiveDollar) {
   const sent = { mood: 'idle', fps: POWER.activeFps, budget: POWER.mainsBudgetMs, paused: false, ...size } as const
   let isGone = () => {}
   const h: Helper = {
-    token, folder, sent, rest: '', isShowing: false, refusals: 0, unwatched: 0,
+    token, folder, sent, isUnsure: false, losses: 0, rest: '', isShowing: false, refusals: 0, unwatched: 0,
     firstGeneration,
     gone: new Promise(resolve => {
       isGone = resolve
@@ -523,13 +571,36 @@ async function start($: LiveDollar) {
   helper = h
   void listen($, h).catch(() => {}).finally(isGone)
   if (!wanted || off) return stopLive($) // closed while it opened
-  steer($)
+  steer()
+}
+
+/** The pane's ticker lends its `$`, which no draw can end. `side` is made with the same one. */
+export function lendLive($: LiveDollar, side: PaneSide) {
+  pane = side
+  lent = {
+    start: () => start($).catch(error => {
+      if (!isAborted(error)) giveUp($, String(error)) // else the next draw tries again
+    }),
+    send: async (token, text) => {
+      await $.process.send({ token, text })
+    },
+    close: async token => $.process.close({ token }),
+    tidy: () => tidy($),
+  }
+  const left = [...unclosed]
+  unclosed.clear()
+  // A new helper waits for this.
+  if (left.length > 0) leaving = Promise.all([leaving, ...left.map(token => close($, token))]).then(() => {})
 }
 
 /** A draw of the pane with the option off: nothing is built or drawn, but old files go and the motion setting counts. */
-export function withoutLive($: LiveDollar) {
-  if (isTidied) return
+export function withoutLive() {
+  if (isTidied || !lent) return
   isTidied = true
+  lent.tidy()
+}
+
+function tidy($: LiveDollar) {
   checkMotion($).catch(error => note($, `cannot tell about reduced motion: ${error}`))
   findHome($)
     .then(home => home && sweepOnce($, home))
@@ -537,22 +608,19 @@ export function withoutLive($: LiveDollar) {
 }
 
 /** Every draw of the pane on a terminal that shows pictures. */
-export function wantLive($: LiveDollar, next: Wanted, side: PaneSide) {
+export function wantLive(next: Wanted) {
   if (off) return
-  pane = side
   isDrawn = true
   if (wanted?.change !== next.change) {
     changes++
     changedAt = undefined
   }
   wanted = next
-  if (helper) return steer($)
-  if (starting) return
-  starting = start($)
-    .catch(error => giveUp($, String(error)))
-    .finally(() => {
-      starting = undefined
-    })
+  if (helper) return steer()
+  if (starting || !lent) return
+  starting = lent.start().finally(() => {
+    starting = undefined
+  })
 }
 
 /** Every stamp of the pane's ticker, after it asked the work guard. */
@@ -567,7 +635,7 @@ export async function pulseLive($: LiveDollar, at: number) {
   h.unwatched = 0
   focus = (await read($, { plugin: 'engine', key: 'focus' }).catch(() => undefined)) ?? 'unknown'
   if (!h.sent.paused && at - batteryAt >= POWER.batteryCheckMs) checkBattery($).catch(error => note($, `cannot tell about the battery: ${error}`))
-  steer($)
+  steer(true)
   if (still) void show($, h).catch(() => {})
 }
 
@@ -577,7 +645,7 @@ export async function stopLive($: LiveDollar, isOver = false) {
   stops++
   if (isOver) off = true
   if (builder) {
-    await $.process.close({ token: builder }).catch(() => {})
+    await close($, builder)
     await starting // it clears up
   }
   const h = helper
@@ -586,7 +654,7 @@ export async function stopLive($: LiveDollar, isOver = false) {
   leaving = (async () => {
     await $.process.send({ token: h.token, text: 'quit\n' }).catch(() => {})
     await Promise.race([h.gone, $.clock.sleep(LEAVE_MS).catch(() => {})])
-    await $.process.close({ token: h.token }).catch(() => {}) // had it left already, this does nothing
+    await close($, h.token) // had it left already, this does nothing
     await removeFrames($, h.folder).catch(() => {}) // a later session clears it
   })()
   return leaving

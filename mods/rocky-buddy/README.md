@@ -49,8 +49,8 @@ On a Mac with Apple silicon the first open pane builds the helper from the sourc
 - **A build that fails** leaves `renderer-<key>.failed` with the reason and is tried again after a day. Delete that file to try sooner. A build that was ended from outside leaves no note and is tried again next time.
 - **What it can see.** The tools check, the build and the helper get none of your session's environment variables. The build gets `HOME`, the temporary folder and a `PATH` with only the system's own programs, so it uses Apple's compiler and no other.
 - **When it runs.** Only while the pane is open and drawn, one per session, and only where Rocky is allowed. It ends with the pane, the session or a reload, and so does a build that is still running. If it dies it is started again at most three times in five minutes; after that, or on a GPU that cannot do it, the session keeps the built-in pictures.
-- **Power.** 30 frames a second while something happens and 15 when idle; at most 10 while the terminal is not in front, and at most 15 on battery. After 45 seconds of idle (20 when not in front) he rests until his mood changes. A question to you counts as idle once it is 5 seconds old, so while one is left open overnight the helper rests. The numbers are in `POWER` in `hooks/live.ts`.
-- **The stone.** While he works he carves the stone in front of him, in five steps, into a small star: about 80 seconds of hammering. On good news he lifts what he has made so far (after a very short job he cheers with empty hands), and his next work starts with a rough stone. If work goes on while he still holds it up, he puts it down and carves on. It counts his hammer blows and nothing else: it does not show how far Claude is. The built-in pictures do not have it.
+- **Power.** 30 frames a second while something happens, and 15 when he is calm or a command runs for long; at most 10 while the terminal is not in front, and at most 15 on battery. After 45 seconds of idle (20 when not in front) he rests until his mood changes. While a turn runs he rests only when the window is not in front. The one exception is a question to you: it counts as idle once it is 5 seconds old, so while one is left open overnight the helper rests. The numbers are in `POWER` in `hooks/live.ts`.
+- **The stone.** The live Rocky has a stone, and it tells you where Claude is: **stone on his back = finished, tool in hand = still working, both hands open and empty = needs you.** He turns the stone to read, sifts the chips to search, shapes it only when Claude edits a file, and rests a hand on it while a command runs. At the end of an answered turn he lifts it and sets it on his back. It is not a progress bar. The built-in pictures do not have it.
 - **Reduced motion.** With `prefersReducedMotion` in Claude Code's settings, or the Mac's own Reduce Motion where that is not set, each mood is one still picture. It is read at the first open pane, and again whenever a helper starts. It counts for the built-in pictures too, also with `live` off, but not for the ASCII figure.
 
 ## Limits
@@ -69,17 +69,18 @@ What you see, and what it means:
 
 | Rocky is | The bubble says | Meaning |
 | --- | --- | --- |
-| thinking | `hmm hmm hmm` | Claude is thinking. Nothing is needed from you. After 2 minutes his body calms down; the words stay while the turn runs |
-| working | what he does, like `edit edit: app.ts` or `friends: 2 working` | A tool or a subagent is running. 20 seconds into a long call his body calms down; the words stay while the turn runs |
-| **waiting for you** | `need you, question?` | Claude Code asks you something and waits for the answer |
+| thinking | `hmm hmm hmm` | Claude is thinking. Nothing is needed from you. The words stay while the turn runs, however long that takes |
+| working | what he does, like `edit edit: app.ts` or `friends: 2 working` | A tool or a subagent is running. He stays at work until the turn ends, also in a long call |
+| **waiting for you** | `need you: yes, no?`, `need you, question?` | Claude Code waits for you: to allow something, or to answer a question |
 | in trouble | `worry: Bash failed`, `worry: 3 tests fail` | Something failed. Claude usually goes on by itself, but after `worry: turn failed` it has stopped |
-| finished | `good good good`, then `done done done` | The turn is complete. The words stay until your next prompt or the next tool call |
+| finished | `good good good`, then `done done done` | The turn is complete: he lifts the stone, then carries it on his back. The words stay until your next prompt or the next tool call |
+| pleased | `good: tests pass`, `good good: commit` | A step went well. He only nods, because Claude is not finished |
 | stopped | `stopped stopped` | The turn ended without an answer: you interrupted it, said no, or it failed. The words stay as long as the ones above |
 | idle | `ready ready` before the first turn, `...` when a subagent has worked on after a turn, or he missed how it ended | No turn is running, and nothing else that he knows of |
 
-`idle` (arms low, a slow breath), `thinking` (one hand up to his shell, a calm tap), `working` (fast alternating hammer strikes with sparks), `worry` (arms pulled in, a shake), `happy` (both arms waving, bouncing), and `waiting`, which the built-in pictures and the ASCII figure draw as `thinking`. A mood is shown for a while after its last event, then he settles back to idle; only `waiting` lasts until you have answered.
+The built-in pictures and the ASCII figure know fewer moods: `idle` (arms low, a slow breath), `thinking` (one hand up to his shell, a calm tap), `working` (fast alternating hammer strikes with sparks), `worry` (arms pulled in, a shake), `happy` (both arms waving, bouncing), and `waiting`, which they draw as `thinking`. There a mood is shown for a while after its last event, then he settles back to idle, also in the middle of a turn, and a nod looks like `happy`; only `waiting` lasts until you have answered.
 
-A side pane in fullscreen rendering is 24 columns wide, which leaves 20 characters for the words. Rocky's fixed lines fit; the name of a tool or an agent in one is cut, and any other line that is longer, such as one with a long file name, is cut with `..`.
+A side pane in fullscreen rendering is 24 columns wide, of which 19 characters are left for the words. Rocky's fixed lines fit; the name of a tool or an agent in one is cut, and any other line that is longer, such as one with a long file name, is cut with `..`.
 
 ### What the bubble says while he works
 
@@ -91,7 +92,7 @@ Rocky narrates the tool call in his doubled-verb way:
 | Read | `read read: README.md` |
 | Grep, Glob | `search search` (never the pattern) |
 | Bash: a test runner (`pytest`, `bats`, `npm`/`pnpm`/`yarn test` or `run test[:x]`, `go test`, `cargo test`, `claude plugin test`, `uv run pytest`) | `test test: pytest` |
-| Bash: git | `git git: status` (only a real git subcommand from a fixed list; `git git` for a flag or any other word) |
+| Bash: git | `git git: status` (only a real git subcommand from a fixed list; `git git` for a flag or any other word; `git: cherry-pick` where that is too long) |
 | Bash: a plain command | `run run: ls` (the first word) |
 | Bash: anything else (a wrapper such as `sudo`, `env`, `time`, `nohup` or `xargs`; a variable assignment first; quotes, `$`, or any other shell syntax in the first word) | `run run` |
 | WebFetch, WebSearch | `look look: web` |
@@ -105,13 +106,13 @@ When a call finishes Rocky reacts to the outcome with a fixed line, never with t
 
 | What happened | Mood and line | Shown for |
 | --- | --- | --- |
-| A test run (the runners above) fails | worry, `worry: tests fail`, or `worry: 3 tests fail` (`1 test fails` for one, `worry: 120 fail` from 100 on) when the output has a count he knows | 20 s |
-| A test run succeeds | happy, `good: tests pass` | 4 s |
-| `git commit` succeeds | happy, `good good: commit` | 4 s |
-| `git push` succeeds | happy, `good good good: push` | 4 s |
-| `gh pr merge` succeeds | happy, `amaze amaze: merged` | 8 s |
-| Any other failure | worry, `worry: <tool> failed` (for an MCP tool, its server; cut to 6 characters) | 20 s |
-| You say no to a call | thinking, `okay okay: not that` | until Claude starts the next call; 4 s once the turn is over, then `stopped stopped`. Calls that were already running and agents do not replace it, and neither does a call you allow after it in the same batch: that one stays unseen until the turn ends or Claude starts another call |
+| A test run (the runners above) fails | worry, `worry: tests fail`, or `worry: 3 tests fail` (`1 test fails` for one, `worry: 12 fail` from 10 on) when the output has a count he knows | 20 s |
+| A test run succeeds | a nod, `good: tests pass` | 4 s |
+| `git commit` succeeds | a nod, `good good: commit` | 4 s |
+| `git push` succeeds | a nod, `good good: push` | 4 s |
+| `gh pr merge` succeeds | a nod, `amaze amaze: merged` | 8 s |
+| Any other failure | worry, `worry: <tool> failed` (for an MCP tool, its server; cut to 5 characters) | 20 s |
+| You say no to a call | thinking, `okay: you said no` | until Claude starts the next call; 4 s once the turn is over, then `stopped stopped`. Calls that were already running and agents do not replace it, and neither does a call you allow after it in the same batch: that one stays unseen until the turn ends or Claude starts another call |
 | Any other success | the working line, as above | |
 
 The only thing ever read from a result is a failure count, and only as a whole number from 1 to 9999 (`9999+` above that), looked for in the last 20,000 characters (where summaries are) with anchored, bounded patterns so a huge or hostile output cannot slow the hook: `pytest` and `npm`/`pnpm`/`yarn` (`N failed`), `uv run pytest`, `bats` (lines starting `not ok`), `claude plugin test` (` N fail`), `go test` (`--- FAIL` lines), `cargo test` (`N failed` in the `test result: FAILED` line). Any other output text is never shown. A failed commit or push is an ordinary failure. Your no is a call you were asked about that ends in an error while the session still waits for you; any other refusal is a failure. If several calls ask at once, one that you allowed and that fails while the next question is open can be taken for a no.
@@ -125,10 +126,10 @@ A finished agent's report is read for one thing only, a status token in its last
 | Status | Mood and line | Shown for |
 | --- | --- | --- |
 | `BLOCKED`, `NEEDS_CONTEXT` | worry, `worry: <agent> stuck` | 20 s |
-| `DONE_WITH_CONCERNS` | worry, `hmm: <agent> concerns` | 10 s |
-| `DONE` | happy, `good: <agent> done` | 4 s |
+| `DONE_WITH_CONCERNS` | worry, `hmm: <agent> worries` | 10 s |
+| `DONE` | a nod, `good: <agent> done` | 4 s |
 
-A finished agent never replaces a mood that is still showing and belongs to something else: a failure, an outcome, or a face the assistant set. It does replace a tool's working line and an idle or thinking Rocky. Nothing else of a report is ever read or shown. `<agent>` is the agent type, the part before `__` of a CAST-style name, and only if it is plain letters, digits, `_`, `:` or `-` and does not look sensitive (cut to the 6 to 9 characters the line has room for); otherwise `friend`. A run that was aborted or errored gets no status mood.
+A finished agent never replaces a mood that is still showing and belongs to something else: a failure, an outcome, or a face the assistant set. It does replace a tool's working line and an idle or thinking Rocky. Nothing else of a report is ever read or shown. `<agent>` is the agent type, the part before `__` of a CAST-style name, and only if it is plain letters, digits, `_`, `:` or `-` and does not look sensitive (cut to the 6 to 8 characters the line has room for); otherwise `friend`. A run that was aborted or errored gets no status mood.
 
 **How it is known.** An agent's start (`agent.spawn`) is a +1 and its own `turn.complete` (carrying its agent id, for foreground and background agents alike: the Agent tool's launch return is not the end) a -1. Both hooks only observe, and return what they were given; nothing about a spawn is rewritten. The running set lives in state, so it survives a reload, and the start time of each entry is kept in the mood record: **each entry counts on its own clock**, for 30 minutes from its start, so a completion that never came cannot leave a count for ever, and when the oldest entry expires the younger ones keep counting. The price: a subagent that really runs longer than 30 minutes drops out of the count. An end that arrives before its start leaves a short-lived (one minute) note, and the late start is then dropped. Everything goes through the same guard as the rest of Rocky.
 
@@ -143,7 +144,7 @@ Rocky watches how full the context is and when it is compacted. Both hooks only 
 | What happened | Rocky shows | Lasts |
 | --- | --- | --- |
 | The fill crosses 80% upward, and again at 90% | worry, `brain full: 85%` (the whole percent read) | 20 s |
-| The main conversation is compacted | happy, `brain small now` | 6 s |
+| The main conversation is compacted | a nod, `brain small now` | 6 s |
 
 Only an upward crossing speaks: a steady 85% does not nag, and a drop below 80% re-arms it. The last reading is forgotten when a session starts. Only a whole number from 0 to 100 is read or shown; anything else is ignored. A subagent's compaction (it carries an `agentId`) is ignored, and so is a skipped one. Neither line replaces a face the assistant set, a failure or an outcome that is still showing (Rocky's own context worry does give way to a later 90% line or a compaction). A `precompute` compaction installs nothing, so it is ignored too. Nothing is written in a work folder.
 
@@ -165,7 +166,7 @@ The assistant can set Rocky's face itself, through a tool, `rocky_mood` (the mod
 
 **What is checked.** The mood must be one of the five, and `line` is required (a missing or non-string one is refused with an error and nothing is written), but it may be an empty string: the mood then shows its own words. **The line is words only, by design:** after the usual cleaning it must be at most five words of ASCII letters A-Z and a-z (other scripts, accented letters and look-alike letters drop the line; an apostrophe or hyphen inside a word; `! ? : , .` at its end), each at most 12 letters. No digits, symbols, `_`, `@`, `/`, `\`, `$`, backticks or dots inside a word; a line that is longer, or looks sensitive, is dropped whole, and the mood shows its own words. That is what keeps a key, a token, a path or a command out of the bubble, since a filter built for file names cannot. A short random-looking word of letters can still pass. The tool never echoes the line back: it answers `ok`. A call within 5 s of the last one that took is ignored (it still answers `ok`, and writes nothing).
 
-**What holds the bubble.** A face the assistant set counts as a live mood: later tool-call narration, and the end of a call, do not replace it while it lasts, a finished subagent and the friends count do not either, and a later `rocky_mood` call does. A real event (a failing test run, a commit) still replaces it, and a question to you shows over it. `waiting` is not one of the moods the tool offers: only a real question shows it.
+**What holds the bubble.** A `happy` face is a nod while the turn runs; if it still shows when the turn ends with an answer, he cheers with its words. `worry` holds through the end of a turn, `working` and `thinking` do not. A face the assistant set counts as a live mood: later tool-call narration, and the end of a call, do not replace it while it lasts, a finished subagent and the friends count do not either, and a later `rocky_mood` call does. A real event (a failing test run, a commit) still replaces it, and a question to you shows over it. `waiting` is not one of the moods the tool offers: only a real question shows it.
 
 **Only where he is.** The tool is registered only where Rocky is allowed when the session starts. A registered tool cannot be withdrawn mid-session, so if a session moves into a work folder the tool answers `Rocky is not here.` and writes nothing.
 
@@ -173,7 +174,7 @@ The assistant can set Rocky's face itself, through a tool, `rocky_mood` (the mod
 
 ### Permission questions
 
-Rocky shows `need you, question?` exactly while Claude Code says that the session waits for you (`session.state`): a permission prompt, a question, a plan to approve. A menu you opened yourself does not count. Outside fullscreen rendering Claude Code shows the question in the pane's place, so you see him wait only with `tui` set to `fullscreen`.
+Rocky waits exactly while Claude Code says that the session waits for you (`session.state`). He says `need you: yes, no?` when you are asked to allow something (a permission, sandbox or worker request) and `need you, question?` for anything else. A menu you opened yourself does not count. Outside fullscreen rendering Claude Code shows the question in the pane's place, so you see him wait only with `tui` set to `fullscreen`.
 
 - **Nothing covers it**, and nothing the assistant wrote with `rocky_mood` stands beside it. What happens meanwhile goes on beneath, and shows after your answer if its time has not passed. Then Rocky goes on with what he did before.
 - **He changes nothing about the question.** His `tool.check` and `session.state` hooks only observe: they hand on exactly what they got, wait for none of his own work, and a failure of his cannot reach the verdict.

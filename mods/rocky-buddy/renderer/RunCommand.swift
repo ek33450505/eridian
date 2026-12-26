@@ -61,7 +61,7 @@ private struct FrameLoop {
   let tracer: Tracer
   let frames: FrameFolder
   let parent: pid_t
-  private var rig = Rig()
+  private var rig = Rig(chipSeed: .random(in: 0...UInt32.max))
   private var commands: CommandReader
   private var governor = SampleGovernor()
   /// The last size asked for. It is applied with the next frame, so a flood of sizes costs nothing.
@@ -150,8 +150,8 @@ private struct FrameLoop {
     for line in lines {
       let words = line.split(separator: " ").map(String.init)
       switch (words.first, words.count) {
-      case ("mood", 2):
-        if let mood = Mood(rawValue: words[1]) { rig.setMood(mood) }
+      case ("mood", 2...):
+        if let mood = Mood(name: words.dropFirst().joined(separator: " ")) { rig.setMood(mood) }
       case ("fps", 2):
         guard let fps = Int(words[1]), RunOptions.fpsRange.contains(fps) else { continue }
         period = 1 / Double(fps)
@@ -160,7 +160,9 @@ private struct FrameLoop {
         guard let width = Int(words[1]), let height = Int(words[2]),
           RunOptions.sizeRange.contains(width), RunOptions.sizeRange.contains(height)
         else { continue }
-        newSize = RunOptions.drawnSize(width: width, height: height)
+        let size = RunOptions.drawnSize(width: width, height: height)
+        // He draws at that size already: nothing to do, and another one that was still waiting is off.
+        newSize = size == (tracer.width, tracer.height) ? nil : size
       case ("budget", 2):
         guard let budget = Double(words[1]), SampleGovernor.budgetRange.contains(budget) else {
           continue

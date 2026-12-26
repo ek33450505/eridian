@@ -27,7 +27,7 @@ final class Tracer {
     var eye, right, up, forward: SIMD4<Float>
     var keyDirection, keyColor: SIMD4<Float>
     var focalLength, aperture, focusDistance: Float
-    var frame, samples, width, height: UInt32
+    var frame, samples, width, height, hammer: UInt32
   }
 
   /// Where a mesh lies in the shared buffers, and what every instance of it has in common.
@@ -127,7 +127,7 @@ final class Tracer {
       build.endEncoding()
 
       guard let encoder = commands.makeComputeCommandEncoder() else { throw RendererError.outOfMemory }
-      var uniforms = uniforms(frame: frame)
+      var uniforms = uniforms(frame: frame, focus: Camera.focus(on: parts[Rig.workStonePart].position))
       encoder.setComputePipelineState(tracePipeline)
       encoder.setBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
       encoder.setAccelerationStructure(sceneStructure, bufferIndex: 1)
@@ -179,7 +179,7 @@ final class Tracer {
     }
   }
 
-  private func uniforms(frame: Int) -> Uniforms {
+  private func uniforms(frame: Int, focus: Float) -> Uniforms {
     let (forward, right, up) = (Camera.forward, Camera.right, Camera.up)
     let key = normalize(right * -0.66 + Vec3(0, 0.88, 0) - forward * 0.34)
     return Uniforms(
@@ -187,9 +187,9 @@ final class Tracer {
       forward: SIMD4(forward, 0),
       keyDirection: SIMD4(key, 0), keyColor: SIMD4(7.6, 6.7, 5.5, 0),
       focalLength: Float(height) * 0.5 / tan(Camera.fieldOfView * 0.5), aperture: 0.075,
-      focusDistance: Camera.distance - 0.75,
+      focusDistance: focus,
       frame: UInt32(truncatingIfNeeded: frame), samples: UInt32(samples),
-      width: UInt32(width), height: UInt32(height))
+      width: UInt32(width), height: UInt32(height), hammer: UInt32(Rig.hammerPart))
   }
 }
 

@@ -26,6 +26,7 @@ struct Uniforms {
   float4 keyDirection, keyColor;
   float focalLength, aperture, focusDistance;
   uint frame, samples, width, height;
+  uint hammer;  // which instance it is
 };
 
 // What `trace` leaves for `resolve`: averages over the samples of a pixel.
@@ -34,6 +35,7 @@ struct TracedPixel {
   half4 surface;  // the colour and the coverage it would have in even light
   half4 normal;   // xyz, distance from the camera
   float variance; // of the light's average brightness
+  float hammer;   // how much of the pixel shows the hammer stone
 };
 
 using SceneIntersector = intersector<triangle_data, instancing>;
@@ -297,6 +299,7 @@ struct Path {
   float3 origin, direction;
   float4 surface;  // of the first thing it hits, see TracedPixel
   float4 normal;
+  float hammer;    // whether that is the hammer stone
   float3 light;       // already multiplied by alpha
   float3 throughput;  // how much of the light it finds next still reaches the camera
   float distance;
@@ -349,6 +352,7 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
   if (path.bounce == 0) {
     path.surface = float4(surface.albedo, 1);
     path.normal = float4(surface.normal, hit.distance);
+    path.hammer = hit.instance_id == u.hammer ? 1 : 0;
   }
   float3 view = -direction;
   path.origin += direction * hit.distance + surface.faceNormal * 0.0008;
@@ -421,7 +425,7 @@ static Path cameraPath(constant Uniforms &u, uint2 pixel, thread Random &random)
   float lensAngle = 2 * pi * x.y;
   float3 origin = u.eye.xyz + u.right.xyz * (lensRadius * cos(lensAngle))
       + u.up.xyz * (lensRadius * sin(lensAngle));
-  return Path{origin, normalize(focus - origin), float4(0), float4(0), float3(0), float3(1), 0, 0, 0};
+  return Path{origin, normalize(focus - origin), float4(0), float4(0), 0, float3(0), float3(1), 0, 0, 0};
 }
 
 kernel void trace(
@@ -439,7 +443,7 @@ kernel void trace(
   uint probes = max(8u, u.samples / 4);
 
   float4 light = 0, surface = 0, normal = 0;
-  float squares = 0;
+  float squares = 0, hammer = 0;
   uint done = 0;
   Random random{seed, 0, 0};
   Path path = cameraPath(u, pixel, random);
@@ -452,6 +456,7 @@ kernel void trace(
     light += seen;
     surface += path.surface;
     normal += path.normal;
+    hammer += path.hammer;
     float brightness = dot(seen.rgb, brightnessWeights);
     squares += brightness * brightness;
     done++;
@@ -466,7 +471,7 @@ kernel void trace(
   float mean = dot(light.rgb, brightnessWeights) * share;
   traced[pixel.y * u.width + pixel.x] = TracedPixel{
       half4(light * share), half4(surface * share), half4(normal * share),
-      max(0.f, squares * share - mean * mean) * share};
+      max(0.f, squares * share - mean * mean) * share, hammer * share};
 }
 
 // MARK: Noise filter
@@ -513,7 +518,13 @@ kernel void resolve(
         weights += weight;
       }
     }
-    result = sum / weights * surface;
+    result = sum / weights;
+    // Where no light gets, a trace of it: a black limb looks like a hole on a dark terminal.
+    float shade = exp(-dot(result.rgb, brightnessWeights) / 0.10);
+    result.rgb += 0.05 * shade;
+    result *= surface;
+    // The hammer is so dark that its own colour swallows that, so it gets some more.
+    result.rgb += 0.045 * shade * center.hammer;
   }
 
   float3 color = result.a > 0.002 ? result.rgb / result.a : 0;

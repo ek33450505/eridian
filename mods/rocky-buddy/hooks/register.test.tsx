@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, SessionState, UiBlitArgs } from 'claude-code'
 
-import { agentOutcome, agentStatus, failCount, isPersonAsk } from './outcome'
+import { agentOutcome, agentStatus, failCount, isPersonAsk, outcomeFor } from './outcome'
 
 const PANE = {
   plugin: 'rocky-buddy',
@@ -917,7 +917,7 @@ test('a corrupt mood or a negative frame counter still names a real frame file',
   on('state.get', (_, e) => {
     const key = (e as { key?: unknown }).key
     if (key === 'mood') {
-      return { value: { version: 1, value: { shape: 'mood-8', value: { mood: 'zombie', detail: '', gen: 0, until: 1e12, friendStarts: [], waiting: false, rest: '', says: false } } } } as never
+      return { value: { version: 1, value: { shape: 'mood-9', value: { mood: 'zombie', detail: '', gen: 0, until: 1e12, friendStarts: [], waiting: '', rest: '', says: false, work: 'run', atEnd: false } } } } as never
     }
     if (key === 'frame') {
       return { value: { version: 1, value: { shape: 'frame-2', value: { n: -7, now: 0 } } } } as never
@@ -1857,7 +1857,7 @@ const CASES: [string, string, Record<string, unknown>, string][] = [
   ['Bash git with a token in the subcommand slot', 'Bash', { command: 'git 0123456789abcdefghijklmnopqrstuvwxyz' }, 'git git'],
   ['Bash git with an unknown word', 'Bash', { command: 'git frobnicate' }, 'git git'],
   ['Bash git rebase', 'Bash', { command: 'git rebase -i main' }, 'git git: rebase'],
-  ['Bash git cherry-pick', 'Bash', { command: 'git cherry-pick abc' }, 'git git: cherry-pick'],
+  ['Bash git cherry-pick', 'Bash', { command: 'git cherry-pick abc' }, 'git: cherry-pick'],
   ['Bash git worktree', 'Bash', { command: 'git worktree list' }, 'git git: worktree'],
   ['Bash git switch', 'Bash', { command: 'git switch main' }, 'git git: switch'],
   ['Bash a script in the work folder', 'Bash', { command: `${W}/acme/run-release.sh --prod` }, 'run run'],
@@ -1908,7 +1908,7 @@ test('the bubble line is cleaned again when drawn, whatever was stored', async (
   on('state.get', (_, e) => {
     const key = (e as { key?: unknown }).key
     if (key === 'mood') {
-      return { value: { version: 1, value: { shape: 'mood-8', value: { mood: 'working', detail: 'run run: a\u001b[31mb', gen: 0, until: 1e12, friendStarts: [], waiting: false, rest: '', says: false } } } } as never
+      return { value: { version: 1, value: { shape: 'mood-9', value: { mood: 'working', detail: 'run run: a\u001b[31mb', gen: 0, until: 1e12, friendStarts: [], waiting: '', rest: '', says: false, work: 'run', atEnd: false } } } } as never
     }
     if (key === 'frame') return { value: { version: 1, value: { shape: 'frame-2', value: { n: 0, now: 0 } } } } as never
     return { value: { version: 1, value: { shape: 'fallback-1', value: 'image' } } } as never
@@ -2003,7 +2003,7 @@ test('a failed commit is an ordinary failure', async ($, on) => {
 
 test('a successful push is good', async ($, on) => {
   const { said } = await ended($, on, GIT('push', 'origin', 'main'), { result: {}, text: 'done' })
-  expect(said).toBe('good good good: push')
+  expect(said).toBe('good good: push')
 })
 
 test('a failed push is an ordinary failure', async ($, on) => {
@@ -2111,7 +2111,8 @@ test('only the last 20,000 characters are read', () => {
 
 // ---- a person's question ----
 
-const WAITING = 'need you, question?'
+const WAITING = 'need you: yes, no?' // a permission
+const QUESTION = 'need you, question?'
 const HOUR = 60 * 60 * 1000
 
 // What the engine says the session is doing: the record, and the event of a change.
@@ -2156,15 +2157,30 @@ const dialogs = async ($: Engine, on: On, turn = true) => {
   }
 }
 
-for (const waitingFor of ['permission prompt', 'input needed', 'goal proposal', 'sandbox request', 'worker request'] as const) {
+for (const [waitingFor, words] of [
+  ['permission prompt', WAITING],
+  ['sandbox request', WAITING],
+  ['worker request', WAITING],
+  ['input needed', QUESTION],
+  ['goal proposal', QUESTION],
+  ['something new', QUESTION],
+  [undefined, QUESTION],
+] as [SessionState['waitingFor'], string][]) {
   test(`Rocky waits while the session waits (${waitingFor}), and no longer`, async ($, on) => {
     await dialogs($, on)
     await says($, 'waiting', waitingFor)
-    expect(await bubbleSays($)).toBe(WAITING)
+    expect(await bubbleSays($)).toBe(words)
     await says($, 'busy')
     expect(await bubbleSays($)).toBe('hmm hmm hmm')
   })
 }
+
+test('one question after the other: each has its own words', async ($, on) => {
+  await dialogs($, on)
+  await says($, 'waiting', 'permission prompt')
+  await says($, 'waiting', 'input needed')
+  expect(await bubbleSays($)).toBe(QUESTION)
+})
 
 test('a menu the person opened is no question', async ($, on) => {
   await dialogs($, on)
@@ -2174,7 +2190,7 @@ test('a menu the person opened is no question', async ($, on) => {
 })
 
 test('a question has no time limit', async ($, on) => {
-  seeded(on, { mood: MOOD6({ waiting: true }), frame: FRAME_AT(100 * HOUR) })
+  seeded(on, { mood: MOOD6({ waiting: 'permission' }), frame: FRAME_AT(100 * HOUR) })
   engine(on)
   expect(await bubbleSays($)).toBe(WAITING)
 })
@@ -2233,7 +2249,7 @@ for (const when of ['before', 'during']) {
   })
 }
 
-test('answered after a long time, he goes on with the call', async ($, on) => {
+test('answered after a long time, he goes on with the call', { timeoutMs: 20_000 }, async ($, on) => {
   const d = await dialogs($, on)
   await d.asked('ls')
   await d.clock.advance(61_000)
@@ -2302,7 +2318,7 @@ test('a state that cannot be read stops nothing', async ($, on) => {
 
 // ---- a person's no ----
 
-const NOT_THAT = 'okay okay: not that'
+const NOT_THAT = 'okay: you said no'
 
 type Dialogs = Awaited<ReturnType<typeof dialogs>>
 
@@ -2438,7 +2454,7 @@ test('a prompt after a no starts afresh', async ($, on) => {
   await d.ends('ls', FAILED)
   await says($, 'busy')
   await $.turn.start({ text: 'more', turnId: 't2' })
-  await ends($)
+  await ends($, 'answer', 't2')
   expect(await bubbleSays($)).toBe('good good good')
 })
 
@@ -2762,7 +2778,7 @@ for (const [what, overtakes] of [
 }
 
 // ---- every fixed line in the narrow pane ----
-// With fullscreen rendering the side pane is 24 columns wide: 20 for the words.
+// With fullscreen rendering the side pane is 24 columns wide and draws in 23 of them: 19 for the words.
 
 const failsWith = (command: string, text?: string) => async (_: Engine, d: Dialogs) => {
   await d.starts(command)
@@ -2800,7 +2816,8 @@ const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] =
   ['stopped stopped', $ => ends($, 'aborted')],
   ['worry: turn failed', $ => ends($, 'error')],
   ['need you, question?', $ => says($, 'waiting', 'input needed')],
-  ['okay okay: not that', async ($, d) => {
+  ['need you: yes, no?', $ => says($, 'waiting', 'permission prompt')],
+  ['okay: you said no', async ($, d) => {
     await d.asked('ls')
     await d.ends('ls', FAILED)
     await says($, 'busy')
@@ -2808,24 +2825,25 @@ const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] =
   ['work work', $ => setFace($, 'working', '')],
   ['worry worry worry', $ => setFace($, 'worry', '')],
   ['worry: Bash failed', callFails('Bash')],
-  ['worry: WebFe… failed', callFails('WebFetch')],
+  ['worry: WebF… failed', callFails('WebFetch')],
   ['worry: neon failed', callFails('mcp__neon__run_sql')],
-  ['worry: claud… failed', callFails('mcp__claude-artifacts__guide')],
+  ['worry: clau… failed', callFails('mcp__claude-artifacts__guide')],
   ['worry: tests fail', failsWith('pytest')],
   ['worry: 1 test fails', failsWith('pytest', '1 failed')],
-  ['worry: 99 tests fail', failsWith('pytest', '99 failed')],
+  ['worry: 9 tests fail', failsWith('pytest', '9 failed')],
+  ['worry: 10 fail', failsWith('pytest', '10 failed')],
   ['worry: 100 fail', failsWith('pytest', '100 failed')],
   ['worry: 9999+ fail', failsWith('pytest', '123456 failed')],
   ['good: tests pass', succeeds('pytest')],
   ['good good: commit', succeeds('git commit')],
-  ['good good good: push', succeeds('git push')],
+  ['good good: push', succeeds('git push')],
   ['amaze amaze: merged', succeeds('gh pr merge 1')],
   ['good: friend done', reports('', 'DONE')],
-  ['hmm: friend concerns', reports('', 'DONE_WITH_CONCERNS')],
+  ['hmm: friend worries', reports('', 'DONE_WITH_CONCERNS')],
   ['worry: friend stuck', reports('', 'BLOCKED')],
-  ['good: code-rev… done', reports('code-reviewer', 'DONE')],
-  ['hmm: code-… concerns', reports('code-reviewer', 'DONE_WITH_CONCERNS')],
-  ['worry: code-r… stuck', reports('code-reviewer', 'BLOCKED')],
+  ['good: code-re… done', reports('code-reviewer', 'DONE')],
+  ['hmm: code-… worries', reports('code-reviewer', 'DONE_WITH_CONCERNS')],
+  ['worry: code-… stuck', reports('code-reviewer', 'BLOCKED')],
   ['friends: 99 working', async ($, d) => {
     for (let i = 0; i < 99; i++) await spawn($)
     await friendsDone()
@@ -2835,6 +2853,9 @@ const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] =
   ['brain small now', $ => compacted($)],
   ['run run', async (_, d) => d.starts('$X')],
   ['git git', async (_, d) => d.starts('git')],
+  ['git: cherry-pick', async (_, d) => d.starts('git cherry-pick')],
+  ['git git: checkout', async (_, d) => d.starts('git checkout')],
+  ['worry: Agent failed', callFails('Agent')],
   ['edit edit', calls('Edit')],
   ['read read', calls('Read')],
   ['search search', calls('Grep')],
@@ -2842,14 +2863,27 @@ const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] =
   ['friend friend', calls('Agent')],
 ]
 
+test('no line made of a number, an agent or a tool is longer', () => {
+  for (const type of ['a', 'friend', 'x'.repeat(24)]) {
+    for (const status of ['DONE', 'DONE_WITH_CONCERNS', 'BLOCKED', 'NEEDS_CONTEXT'] as const) {
+      expect(agentOutcome(type, status).detail.length).toBeLessThanOrEqual(19)
+    }
+  }
+  for (const n of [0, 1, 2, 9, 10, 99, 100, 999, 1000, 9999, 10_000, 999_999]) {
+    const { detail = '' } = outcomeFor('test', 'pytest', true, `${n} failed`) ?? {}
+    expect(detail).toMatch(/fail/)
+    expect(detail.length).toBeLessThanOrEqual(19)
+  }
+})
+
 for (const [line, play, turn] of FIXED) {
-  test(`the line "${line}" is whole in a pane of 24 columns`, { timeoutMs: 20_000 }, async ($, on) => {
+  test(`the line "${line}" is whole in the narrow pane`, { timeoutMs: 20_000 }, async ($, on) => {
     const d = await dialogs($, on, turn ?? true)
     await play($, d)
     await settle()
-    expect(line.length).toBeLessThanOrEqual(20)
-    expect(await bubbleSays($, 24)).toBe(line)
-    for (const id of ['ls', 'x', '$X', 'git']) await d.ends(id)
+    expect(line.length).toBeLessThanOrEqual(19)
+    expect(await bubbleSays($, 23)).toBe(line)
+    for (const id of ['ls', 'x', '$X', 'git', 'git cherry-pick', 'git checkout']) await d.ends(id)
   })
 }
 
@@ -2902,8 +2936,8 @@ test('rocky_mood cannot set waiting', async ($, on) => {
 
 // ---- what an idle Rocky says ----
 
-const ends = ($: Engine, reason = 'answer') =>
-  $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: reason === 'aborted', reason } as never)
+const ends = ($: Engine, reason = 'answer', turnId = 't1') =>
+  $.turn.complete({ turnId, answer: 'ok', durationMs: 1, isAborted: reason === 'aborted', reason } as never)
 
 test('a finished turn stays done until the next prompt', async ($, on) => {
   const d = await dialogs($, on)
@@ -2956,6 +2990,55 @@ test('a tool call ends stopped too', async ($, on) => {
   expect(await bubbleSays($)).toBe('...')
 })
 
+// A turn can end while its own start still waits for the host (Esc right after a prompt).
+for (const [reason, first, then] of [
+  ['answer', 'good good good', 'done done done'],
+  ['aborted', 'stopped stopped', 'stopped stopped'],
+] as const) {
+  for (const order of ['after', 'before'] as const) {
+    test(`a turn that ended (${reason}) before its start was written has ended; the start comes ${order} the end's write`, async ($, on) => {
+      const d = await dialogs($, on, false)
+      holdCwdNth = 1
+      const start = $.turn.start({ text: 'go', turnId: 't1' })
+      await settle()
+      const letStart = releaseCwd
+      if (order === 'before') holdCwdNth = 3 // the read before the end's write
+      const end = ends($, reason)
+      await settle()
+      const letEnd = releaseCwd
+      letStart()
+      await start
+      await settle()
+      if (order === 'before') letEnd()
+      await end
+      expect(await bubbleSays($)).toBe(first)
+      await d.clock.advance(4500)
+      expect(await bubbleSays($)).toBe(then)
+    })
+  }
+}
+
+test('a turn whose start was not heard, as after a reload, still ends', async ($, on) => {
+  await dialogs($, on, false)
+  await ends($)
+  expect(await bubbleSays($)).toBe('good good good')
+})
+
+test('a start that is overtaken by the next one writes nothing over it', async ($, on) => {
+  const d = await dialogs($, on, false)
+  holdCwdNth = 1
+  const start = $.turn.start({ text: 'go', turnId: 't1' })
+  await settle()
+  await ends($, 'aborted')
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await d.starts('make')
+  releaseCwd()
+  await start
+  await settle()
+  expect(await bubbleSays($)).toBe('run run: make')
+  await d.ends('make')
+})
+
 for (const reason of ['refusal', 'error']) {
   test(`a turn that ended by ${reason} is trouble, then stopped`, async ($, on) => {
     const d = await dialogs($, on)
@@ -3000,7 +3083,7 @@ test('before any turn he is ready', async ($, on) => {
 for (const [tool, said] of [
   ['Read', 'worry: Read failed'],
   ['mcp__neon__run_sql', 'worry: neon failed'],
-  ['x\u001b[31m'.repeat(40), `worry: ${'x'.repeat(5)}\u2026 failed`],
+  ['x\u001b[31m'.repeat(40), `worry: ${'x'.repeat(4)}\u2026 failed`],
   ['\u200b', 'worry worry worry'],
 ] as const) {
   test(`a failed call of ${JSON.stringify(tool).slice(0, 24)} says ${said}`, async ($, on) => {
@@ -3013,8 +3096,8 @@ for (const [tool, said] of [
 }
 
 test('a mood stored by an older version still loads', async ($, on) => {
-  const { waiting, rest, ...old } = MOOD6({ mood: 'working', detail: 'x', until: 1e12 }).value
-  seeded(on, { mood: { shape: 'mood-7', value: old } })
+  const { work, atEnd, ...old } = MOOD6({ mood: 'working', detail: 'x', until: 1e12, waiting: true, rest: 'turn' }).value
+  seeded(on, { mood: { shape: 'mood-8', value: old } })
   engine(on)
   expect(await bubbleSays($)).toBe('ready ready') // declined: he starts afresh
   await $.turn.start({ text: 'go', turnId: 't1' })
@@ -3153,14 +3236,14 @@ test('a new session starts with no friends', async ($, on) => {
 })
 
 const REPORTS: [string, string, string, number | undefined][] = [
-  ['Status: BLOCKED', 'Summary: x\n\nStatus: BLOCKED', 'worry: code-r… stuck', undefined],
-  ['NEEDS_CONTEXT like BLOCKED', 'Status: NEEDS_CONTEXT', 'worry: code-r… stuck', undefined],
-  ['DONE_WITH_CONCERNS', 'blah\nStatus: DONE_WITH_CONCERNS', 'hmm: code-… concerns', 10000],
-  ['DONE', 'blah\nStatus: DONE', 'good: code-rev… done', 4000],
-  ['the markdown form', 'x\n**Status:** DONE', 'good: code-rev… done', 4000],
-  ['the bold form', '**Status**: BLOCKED', 'worry: code-r… stuck', undefined],
-  ['the JSON form', '```json status\n{ "schema_version": "1.0", "status": "BLOCKED" }\n```', 'worry: code-r… stuck', undefined],
-  ['the JSON form with spaces', '{"status" : "DONE"}', 'good: code-rev… done', 4000],
+  ['Status: BLOCKED', 'Summary: x\n\nStatus: BLOCKED', 'worry: code-… stuck', undefined],
+  ['NEEDS_CONTEXT like BLOCKED', 'Status: NEEDS_CONTEXT', 'worry: code-… stuck', undefined],
+  ['DONE_WITH_CONCERNS', 'blah\nStatus: DONE_WITH_CONCERNS', 'hmm: code-… worries', 10000],
+  ['DONE', 'blah\nStatus: DONE', 'good: code-re… done', 4000],
+  ['the markdown form', 'x\n**Status:** DONE', 'good: code-re… done', 4000],
+  ['the bold form', '**Status**: BLOCKED', 'worry: code-… stuck', undefined],
+  ['the JSON form', '```json status\n{ "schema_version": "1.0", "status": "BLOCKED" }\n```', 'worry: code-… stuck', undefined],
+  ['the JSON form with spaces', '{"status" : "DONE"}', 'good: code-re… done', 4000],
 ]
 
 for (const [name, report, line, ttl] of REPORTS) {
@@ -3187,7 +3270,7 @@ test('a blocked report is worry until it fades, then the remaining friends show'
   await spawn($, 'planner')
   await finish($, 'a1', 'Status: BLOCKED')
   await settle()
-  expect(await bubbleSays($)).toBe('worry: code-r… stuck')
+  expect(await bubbleSays($)).toBe('worry: code-… stuck')
   await clock.advance(21000)
   expect(await bubbleSays($)).toBe('friends: 1 working')
 })
@@ -3234,7 +3317,7 @@ for (const [raw, shown] of TYPES) {
     await spawn($, raw)
     await finish($, 'a1', 'Status: DONE')
     await settle()
-    expect(await bubbleSays($)).toBe(`good: ${cut(shown, 9)} done`)
+    expect(await bubbleSays($)).toBe(`good: ${cut(shown, 8)} done`)
   })
 }
 
@@ -3269,7 +3352,7 @@ test('only the last 4,000 characters of a report are read', () => {
 test('only the status token comes out of a report, nothing else', () => {
   const secret = 'Status: BLOCKED token=ghp_secretsecretsecret'
   expect(agentStatus(`${secret}`)).toBe('BLOCKED')
-  expect(agentOutcome('code-reviewer', 'BLOCKED').detail).toBe('worry: code-r… stuck')
+  expect(agentOutcome('code-reviewer', 'BLOCKED').detail).toBe('worry: code-… stuck')
 })
 
 const REPORT_BIG = 200000
@@ -3331,8 +3414,8 @@ const seeded = (on: On, seed: Record<string, unknown>) => {
 }
 
 const MOOD6 = (extra: Record<string, unknown>) => ({
-  shape: 'mood-8',
-  value: { mood: 'idle', detail: '', gen: 0, until: 0, friendStarts: [], waiting: false, rest: '', says: false, ...extra },
+  shape: 'mood-9',
+  value: { mood: 'idle', detail: '', gen: 0, until: 0, friendStarts: [], waiting: '', rest: '', says: false, work: 'run', atEnd: false, ...extra },
 })
 
 test('a count whose time has passed is not shown', async ($, on) => {
@@ -3471,7 +3554,7 @@ test('a finished agent does replace a tool\'s working line', async ($, on) => {
   expect(await bubbleSays($)).toBe('run run: ls')
   await finish($, 'a1', 'Status: BLOCKED')
   await settle()
-  expect(await bubbleSays($)).toBe('worry: code-r… stuck')
+  expect(await bubbleSays($)).toBe('worry: code-… stuck')
   release()
   await call
 })
@@ -3568,7 +3651,7 @@ for (const [what, cwd, counted] of [
     // and its end gives no mood when it was not counted
     await finish($, 'a1', 'Status: BLOCKED')
     await settle()
-    expect(await bubbleSays($)).toBe(counted ? 'worry: code-r… stuck' : 'ready ready')
+    expect(await bubbleSays($)).toBe(counted ? 'worry: code-… stuck' : 'ready ready')
   })
 }
 

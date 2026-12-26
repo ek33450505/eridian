@@ -16,10 +16,10 @@ enum StarPose {
   /// The middle of the star, in the stone's coordinates.
   static let center = Vec3(0.029, -0.028, 0.008)
 
-  /// Where a hand holds stages 1...5 from below, and which way it points, in the stone's coordinates: at the
+  /// Where a hand holds stages 0...5 from below, and which way it points, in the stone's coordinates: at the
   /// underside, for the star in the notch between its feet, and a little from behind. The fingertips carry it,
   /// `gripReach` beyond the wrist, so the hand hides next to nothing of the front.
-  static let grips: [(point: Vec3, direction: Vec3)] = [0.132, 0.132, 0.116, 0.102, 0.097].map {
+  static let grips: [(point: Vec3, direction: Vec3)] = [0.135, 0.132, 0.132, 0.116, 0.102, 0.097].map {
     (center - axes.columns.1 * $0, axes * Vec3(0, cos(0.35), sin(0.35)))
   }
   static let gripReach: Float = 0.31
@@ -125,7 +125,7 @@ private let starCuts = [
     ]),
 ]
 
-/// The flat side all stages rest on. The ground is 0.155 below the stone's middle, see `Rig.workPlace`.
+/// The flat side all stages rest on. The ground is a little higher, see `Rig.workPlace`.
 private let restingHeight: Float = -0.157
 
 // MARK: - Cutting

@@ -22,11 +22,11 @@ struct StillOptions {
   /// Shows the work stone above him, with the star's front toward the camera. For looking at it only.
   var isHeld: Bool
 
-  /// Reads a script such as `idle:0.5;working:0.45`: a mood, and how long he has been in it.
+  /// Reads a script such as `idle:0.5;working edit:0.45`: a mood, and how long he has been in it.
   static func parseScript(_ text: String) throws -> [Shot] {
     let shots = try text.split(separator: ";").map { entry in
       let fields = entry.split(separator: ":")
-      guard fields.count == 2, let mood = Mood(rawValue: String(fields[0])),
+      guard fields.count == 2, let mood = Mood(name: String(fields[0])),
         let seconds = Float(fields[1]), (0...600).contains(seconds)
       else { throw RendererError("--script does not understand \(entry)") }
       return Shot(mood: mood, seconds: seconds)

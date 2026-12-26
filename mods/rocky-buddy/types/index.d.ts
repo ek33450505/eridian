@@ -2,14 +2,20 @@
 export type OwnMood = 'idle' | 'thinking' | 'working' | 'worry' | 'happy'
 // `waiting` is only ever shown: over his own mood, while a person is asked.
 export type Mood = OwnMood | 'waiting'
+// What he works at: only these fixed words ever go to the helper.
+export type Work = 'read' | 'search' | 'edit' | 'run'
+// A mood as the helper (renderer/) is told it. A `nod` is good news on the way,
+// `happy` the end of an answered turn, and `done` what follows that.
+export type HelperMood = 'idle' | 'done' | 'thinking' | `working ${Work}` | 'worry' | 'nod' | 'happy' | 'waiting'
 
 // `gen` rises at each main turn.start and
 // turn.complete: a tool call that settles under another gen than it started in
 // writes nothing. `until` is the clock time the mood is shown until; later, it
 // reads as idle (nothing is written to expire it). `friendStarts` are the start
 // times of the subagents running: the bubble counts those started less than 30
-// minutes before the draw, entry by entry. While `waiting`, the session waits
-// for the person, and Rocky is shown so. `rest` picks an idle Rocky's words: no
+// minutes before the draw, entry by entry. While `waiting` is not '', the session
+// waits for the person, for a yes or no (`permission`) or another answer, and
+// Rocky is shown so. `rest` picks an idle Rocky's words: no
 // turn yet, a turn that finished, one that did not, or ''. While the main turn
 // runs it is 'turn', and his last words stay.
 export type RockyMood = {
@@ -18,11 +24,15 @@ export type RockyMood = {
   gen: number
   until: number
   friendStarts: number[]
-  waiting: boolean
+  waiting: '' | 'permission' | 'question'
   rest: '' | 'ready' | 'turn' | 'done' | 'stopped'
   // True when the assistant set this mood itself (rocky_mood): later tool-call
   // narration does not replace it while it lasts.
   says: boolean
+  // What a working Rocky works at.
+  work: Work
+  // True for the happy face at the end of an answered turn; any other is a nod.
+  atEnd: boolean
 }
 
 // The subagents Rocky has seen start and not yet end, by agent id: when, and
