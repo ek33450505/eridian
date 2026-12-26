@@ -372,7 +372,10 @@ const quiet = () => {}
 // What the work guard reads, fresh each time it is asked.
 type Judging = Pick<EngineInterface, 'session' | 'env' | 'fs'>
 type Clocked = StateDollar & Judging & { clock: { now: () => Promise<number> } }
-type Ticking = LiveDollar
+type Ticking = LiveDollar & {
+  store: { set: (key: string, value: unknown, options: { ifVersion: number }) => Promise<{ isSet: boolean }> }
+  ui: Pick<EngineInterface['ui'], 'toast'>
+}
 
 // The one way a mood changes. `change` sees the stored mood and answers the
 // next one, or undefined to leave it; a change stamps `until` from a
@@ -473,9 +476,54 @@ let otherDenies = 0
 // pictures are on the screen the ticker swaps none and only stamps.
 const paneSide = ($: Ticking): PaneSide => ({
   allowed: async () => (await allowed($)) && !closed,
-  onShown: () => void ensureTicker($, true, SLOW_MS).catch(quiet),
-  onLost: () => void ensureTicker($, true, FAST_MS).catch(quiet),
+  onShown: () => {
+    isLiveHere = true
+    void ensureTicker($, true, SLOW_MS).catch(quiet)
+  },
+  onLost: () => {
+    isLiveHere = false
+    void ensureTicker($, true, FAST_MS).catch(quiet)
+  },
 })
+
+// What the live Rocky's hands and stone mean. `/rocky` says it each time, and he says it
+// by himself once ever on this machine, when his first live picture is there.
+const LEGEND = [
+  'Stone on his back: finished.',
+  'Both hands open and empty: he needs you.',
+  'Hands busy: still working.',
+  'The stone shows how much was edited.',
+  'A star is a lot, not how good it is.',
+].join('\n')
+// The toast has room for three lines of 40 and none for a line break; outside
+// fullscreen it may be cut to one line, so what matters most comes first.
+const LEGEND_TOAST = 'Open empty hands: he needs you. Stone on his back: finished. A star: many edits, not a grade. See /rocky'
+const LEGEND_MS = 20_000
+let isLiveHere = false // live pictures work in this session (the pane may be closed)
+let isLegendClaimed = false // the store was asked in this load
+let isLegendDue = false // it was never shown, and is this session's to show
+let isLegendSaid = false // by /rocky
+
+// Notes that it was shown, before it is: rather never than in every session. Only
+// one session gets a yes, and none where the store cannot be written.
+const claimLegend = async ($: Ticking) => {
+  isLegendClaimed = true
+  try {
+    return (await $.store.set('legend', true, { ifVersion: 0 })).isSet
+  } catch {
+    return false
+  }
+}
+
+const mayShowLegend = () => livePicture() !== undefined && waitsFor === '' && !isLegendSaid
+const offerLegend = async ($: Ticking) => {
+  if (!mayShowLegend()) return
+  if (!isLegendClaimed) isLegendDue = await claimLegend($)
+  // Asked again after each wait; what does not fit now comes with a later stamp.
+  if (!isLegendDue || !(await allowed($)) || !isLegendDue || !mayShowLegend()) return
+  isLegendDue = false
+  $.ui.toast(LEGEND_TOAST, { timeoutMs: LEGEND_MS })
+}
 
 const tick = async ($: Ticking, st: Ticker) => {
   if (st.dead || st.busy) return
@@ -503,6 +551,7 @@ const tick = async ($: Ticking, st: Ticker) => {
       // A write of the question that was refused is made up for here.
       if ((await read($, moodAtom)).waiting !== waitsFor) await apply($, () => undefined).catch(quiet)
       await pulseLive($, now)
+      void offerLegend($).catch(quiet)
     } else {
       st.k++
       now = st.lastNow + st.k * st.period
@@ -1536,7 +1585,10 @@ export const register: Register = (on, options) => {
       await $.ui.open({ id: PANE, title: TITLE })
     }
 
-    return { text: 'Rocky is here.' }
+    if (!isLiveHere) return { text: 'Rocky is here.' } // the built-in figure has no stone
+    isLegendSaid = true
+    if (!isLegendClaimed) void claimLegend($) // the reply does not wait for the store
+    return { text: `Rocky is here.\n${LEGEND}` }
   })
 
   // `gen` counts main turn boundaries: a tool call that settles after one it

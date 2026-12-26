@@ -320,6 +320,11 @@ const setUp = (on: On, options: Options = {}) => {
     removed: [] as string[],
     log: [] as string[],
     opened: 0,
+    /** The plugin's store, what a write to it waits for, and whether it can be written. */
+    stored: new Map<string, unknown>(),
+    storing: undefined as Promise<void> | undefined,
+    isStoreBroken: false,
+    toasts: [] as { text: string; timeoutMs?: number }[],
     refusal: undefined as string | undefined,
     pngRefusal: undefined as string | undefined,
     finishCell: () => {},
@@ -370,6 +375,17 @@ const setUp = (on: On, options: Options = {}) => {
     return answer({ isPlaced: true })
   })
   on('ui.close', () => answer(undefined))
+  on('store.set', async (_, e) => {
+    await seen.storing
+    if (seen.isStoreBroken) throw new Error('the lock')
+    const isSet = e.ifVersion !== 0 || !seen.stored.has(e.key)
+    if (isSet) seen.stored.set(e.key, e.value)
+    return answer({ isSet, version: 1 })
+  })
+  on('ui.toast', (_, e) => {
+    seen.toasts.push(e)
+    return answer(undefined)
+  })
   on('ui.blit', (_, e) => {
     const { source } = e as { source: { file: string } }
     seen.pictures.push(source.file)
@@ -1969,3 +1985,215 @@ for (const reason of ['resume', 'clear'] as const) {
     await ui.unmount()
   })
 }
+
+// ---- the legend of the stone ----
+
+const LEGEND = [
+  'Stone on his back: finished.',
+  'Both hands open and empty: he needs you.',
+  'Hands busy: still working.',
+  'The stone shows how much was edited.',
+  'A star is a lot, not how good it is.',
+].join('\n')
+const TOAST = 'Open empty hands: he needs you. Stone on his back: finished. A star: many edits, not a grade. See /rocky'
+const HERE = 'Rocky is here.'
+const rocky = async ($: Engine, args = '') => (await $.command.run({ command: 'rocky', args } as never)).text
+const texts = (seen: ReturnType<typeof setUp>) => seen.toasts.map(toast => toast.text)
+
+// A pane whose helper runs but has shown nothing yet; `goes` lets it show a picture, or time pass.
+const almost = async ($: Engine, seen: ReturnType<typeof setUp>) => {
+  await $.session.start(SESSION)
+  const ui = await $.ui.mount(PANE)
+  await settle()
+  const goes = async (ms: number) => {
+    for (let gone = 0; gone < ms; gone += 415) {
+      await seen.clock.advance(415)
+      await settle()
+    }
+  }
+  const shows = async () => {
+    seen.helper().frame(0)
+    await settle()
+  }
+  return { ui, goes, shows }
+}
+
+test('the legend is short, and plain', () => {
+  const lines = LEGEND.split('\n')
+  expect(lines.length).toBeLessThanOrEqual(5)
+  for (const line of lines) expect(line).toMatch(/^[A-Z][A-Za-z ,:]{1,38}\.$/)
+})
+
+// Claude Code draws a toast in three lines of 40 at most, and a line break in it as U+FFFD.
+test('the legend: the toast is whole in the room it has', async ($, on) => {
+  const seen = setUp(on)
+  await open($, seen)
+  const [text = ''] = texts(seen)
+  expect(text).toMatch(/^[\x20-\x7e]{1,105}$/)
+  const lines = ['']
+  for (const word of text.split(' ')) {
+    const longer = `${lines.at(-1)} ${word}`.trim()
+    if (longer.length <= 40) lines[lines.length - 1] = longer
+    else lines.push(word)
+  }
+  expect(lines.length).toBeLessThanOrEqual(3)
+  for (const line of lines) expect(line.length).toBeLessThanOrEqual(40)
+  for (const words of ['needs you', 'finished', 'not a grade']) expect(text).toContain(words)
+})
+
+test('the legend: shown once, with the first live picture', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  await goes(2000)
+  expect(texts(seen)).toEqual([]) // no live picture yet
+  expect(seen.stored.size).toBe(0)
+  await shows()
+  await goes(415)
+  expect(texts(seen)).toEqual([TOAST])
+  expect(seen.toasts[0]?.timeoutMs).toBeGreaterThanOrEqual(15_000)
+  expect(seen.stored.size).toBe(1)
+  await goes(5000)
+  await $.session.start(SESSION)
+  await goes(5000)
+  expect(texts(seen)).toEqual([TOAST])
+})
+
+test('the legend: not where an earlier session has shown it', async ($, on) => {
+  const seen = setUp(on)
+  seen.stored.set('legend', true)
+  const { pass, source } = await open($, seen)
+  await pass(3000)
+  expect(isLive(await source())).toBe(true)
+  expect(texts(seen)).toEqual([])
+})
+
+test('the legend: none where the store cannot be written, and Rocky plays on', async ($, on) => {
+  const seen = setUp(on)
+  seen.isStoreBroken = true
+  const { pass, source } = await open($, seen)
+  await pass(3000)
+  expect(texts(seen)).toEqual([])
+  expect(isLive(await source())).toBe(true)
+  expect(await rocky($)).toBe(`${HERE}\n${LEGEND}`) // asked for, it needs no store
+})
+
+test('the legend: none for the built-in figure', { options: { live: false } }, async ($, on) => {
+  const seen = setUp(on)
+  const { pass } = await open($, seen)
+  await pass(3000)
+  expect(await rocky($)).toBe(HERE)
+  expect(texts(seen)).toEqual([])
+  expect(seen.stored.size).toBe(0)
+})
+
+test('the legend: not over a question, but after it', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await shows()
+  await goes(3000)
+  expect(texts(seen)).toEqual([])
+  expect(seen.stored.size).toBe(0)
+  await $.session.state({ status: 'busy' })
+  await goes(415)
+  expect(texts(seen)).toEqual([TOAST])
+})
+
+test('the legend: nor over one that comes while the store is asked', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  let go = () => {}
+  seen.storing = new Promise(resolve => (go = resolve))
+  await shows()
+  await goes(415)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  go()
+  await goes(2000)
+  expect(texts(seen)).toEqual([])
+  await $.session.state({ status: 'busy' })
+  await goes(415)
+  expect(texts(seen)).toEqual([TOAST])
+})
+
+test('the legend: not in a work folder, nor on the way into one', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  let go = () => {}
+  seen.storing = new Promise(resolve => (go = resolve))
+  await shows()
+  await goes(415)
+  seen.cwd = `${HOME}/Projects/work/acme`
+  go()
+  await settle()
+  await goes(3000)
+  expect(texts(seen)).toEqual([])
+  expect(await rocky($)).toBe('Rocky stays home in work sessions.')
+})
+
+test('the legend: /rocky says it, and that counts', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  await shows()
+  expect(await rocky($)).toBe(`${HERE}\n${LEGEND}`)
+  await settle()
+  expect(seen.stored.size).toBe(1)
+  await goes(3000)
+  expect(texts(seen)).toEqual([])
+  expect(await rocky($)).toBe(`${HERE}\n${LEGEND}`) // each time it is typed
+})
+
+test('the legend: /rocky does not wait for a store that never answers', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  seen.storing = new Promise(() => {})
+  await shows()
+  let said: string | undefined
+  void rocky($).then(text => (said = text))
+  await settle()
+  expect(said).toBe(`${HERE}\n${LEGEND}`)
+  await goes(2000)
+  expect(texts(seen)).toEqual([])
+})
+
+test('the legend: said by /rocky while the store is asked, it does not come again', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  let go = () => {}
+  seen.storing = new Promise(resolve => (go = resolve))
+  await shows()
+  await goes(415)
+  const said = rocky($)
+  await settle()
+  go()
+  expect(await said).toBe(`${HERE}\n${LEGEND}`)
+  await goes(3000)
+  expect(texts(seen)).toEqual([])
+})
+
+test('the legend: /rocky before the first live picture has none, so it comes with that', async ($, on) => {
+  const seen = setUp(on)
+  const { goes, shows } = await almost($, seen)
+  expect(await rocky($)).toBe(HERE)
+  await shows()
+  await goes(1000)
+  expect(texts(seen)).toEqual([TOAST])
+})
+
+test('the legend: /rocky has it too when it opens the pane again', async ($, on) => {
+  const seen = setUp(on)
+  await open($, seen)
+  expect(await rocky($, 'close')).toBe('Rocky rests. /rocky brings him back.')
+  await settle()
+  expect(await rocky($)).toBe(`${HERE}\n${LEGEND}`)
+})
+
+test('the legend: no more once the live pictures are given up', async ($, on) => {
+  const seen = setUp(on)
+  const { pass } = await open($, seen)
+  seen.refusal = 'the cells do not decode'
+  for (let n = 1; n < 12; n++) {
+    seen.helper().frame(n)
+    await pass(415)
+  }
+  expect(await rocky($)).toBe(HERE)
+})

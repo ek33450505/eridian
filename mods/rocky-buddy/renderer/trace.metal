@@ -300,6 +300,16 @@ static float3 groundLight(
 
 // MARK: Paths
 
+// How much of the ground shows there: it fades out towards the border of the picture, where a shadow that is cut off
+// would show on a light terminal.
+static float insideBorder(constant Uniforms &u, float3 position) {
+  float3 seen = position - u.eye.xyz;
+  float2 pixel = u.focalLength / dot(seen, u.forward.xyz) * float2(dot(seen, u.right.xyz), dot(seen, u.up.xyz));
+  float2 room = float2(u.width, u.height) / 2 - abs(pixel);
+  float2 fade = smoothstep(0.004f * u.width, 0.09f * u.width, room);
+  return fade.x * fade.y;
+}
+
 struct Path {
   float3 origin, direction;
   float4 surface;  // of the first thing it hits, see TracedPixel
@@ -330,11 +340,12 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
     float openness;
     if (path.bounce == 0) {
       float edge = 1 - smoothstep(0.75, 2.35, radius);
-      if (edge <= 0) return false;
-      path.surface = float4(groundColor * 0.75, 1) * edge * edge;
+      float shown = edge * edge * insideBorder(u, position);
+      if (shown <= 0) return false;
+      path.surface = float4(groundColor * 0.75, 1) * shown;
       path.normal = float4(0, 1, 0, toGround);
       float3 seen = groundLight(scene, random, position, openness);
-      path.alpha = edge * edge * clamp(0.20 + 0.76 * (1 - openness), 0.0, 0.96);
+      path.alpha = shown * clamp(0.20 + 0.76 * (1 - openness), 0.0, 0.96);
       path.light = seen * 0.75 * path.alpha;
       return false;
     }

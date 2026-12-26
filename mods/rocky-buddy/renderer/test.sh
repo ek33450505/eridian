@@ -133,8 +133,8 @@ pass "build"
 "$app" rig --smooth >"$work/smooth.txt"
 awk '
   BEGIN {
-    n = split("shell .10 2.7 work .034 4.5 work-held .22 18 chip .16 7 hammer .42 41 back-upper .085 12 back-lower .075 5 back-knuckle .072 2 " \
-      "back-finger .075 6 front-upper .17 24 front-lower .22 20 front-knuckle .30 37 front-finger .40 40", t, " ")
+    n = split("shell .10 2.7 work .034 6 work-held .22 21 chip .16 7 hammer .42 41 back-upper .085 12 back-lower .075 5 back-knuckle .072 2 " \
+      "back-finger .075 6 front-upper .17 24 front-lower .29 23 front-knuckle .36 37 front-finger .45 42", t, " ")
     for (i = 1; i <= n; i += 3) { move[t[i]] = t[i + 1]; turn[t[i]] = t[i + 2] }
   }
   NF != 3 { next }
@@ -154,8 +154,8 @@ pass "no stone jumps"
 # he strokes his chin, and between two strokes the hand rests on it. In his worry he is never still for long, and never lively.
 awk '
   BEGIN {
-    n = split("limb-step .01 .075 limb-speed 2 6.9 limb-jolt .1 2.6 reaction .009 1 first-strike 1.2 2.0 " \
-      "late-strike .1 1.55 loose-hammer 0 .001 limb-in-shell 0 .215 pose-in-shell 0 .10 raised-in-shell 0 .115 " \
+    n = split("limb-step .01 .105 limb-speed 2 6.9 limb-jolt .1 2.6 reaction .009 1 first-strike 1.2 2.0 " \
+      "late-strike .1 1.70 loose-hammer 0 .001 limb-in-shell 0 .215 pose-in-shell 0 .10 raised-in-shell 0 .115 " \
       "horn 0 .02 sway-horn 0 .125 hasty-horn 0 .10 picture-side .5 .995 hands-up .7 1.1 feet 0 .035 " \
       "early-cheer 1.6 2.05 late-cheer 1.6 2.05 blow-pause 1.065 1.3 blow-spread .10 .30 " \
       "soft-jolt .010 .020 hard-jolt .020 .028 stone-rest 0 .0015 " \
@@ -334,7 +334,7 @@ has_size "$frames/0.rgba" $((128 * 96 * 4)) || fail "a frame has $(size_of "$fra
 pass "frame files have the right size and a picture"
 
 no_hand_is_up || fail "his hands are up before he is happy"
-# He has carved nothing, so both hands are up only for a third of a second. A busy Mac may miss that once.
+# He has carved nothing, so both hands are up only for half a second. A busy Mac may miss that once.
 cheers() {
   printf 'mood idle\nmood happy\n' >&3
   within 2 hands_are_up
@@ -738,6 +738,20 @@ shades.sort()
 if isVerbose { print("hammer", shades.count, shades[shades.count / 20], shades[shades.count / 4], shades[shades.count / 2]) }
 expect("only \(shades.count) pixels of the hammer", shades.count > 600)
 expect("the hammer's shadow is \(shades[shades.count / 4]) bright", shades[shades.count / 4] > 10)
+
+// His shadow fades out before the border of the picture: on a light terminal one that is cut off shows as a line.
+for mood in [Mood.edit, .waiting, .done] {
+  var rig = Rig()
+  rig.setMood(mood)
+  rig.advance(steps: 480)
+  let picture = Array(try whole.render(rig.parts(), frame: 0))
+  func alpha(_ x: Int, _ y: Int) -> Int { Int(picture[(y * 384 + x) * 4 + 3]) }
+  let border = ((0..<384).flatMap { [alpha($0, 0), alpha($0, 339)] } + (0..<340).flatMap { [alpha(0, $0), alpha(383, $0)] }).max()!
+  let below = (100..<284).map { alpha($0, 290) }.max()!
+  if isVerbose { print("border", mood, border, "below him", below) }
+  expect("\(mood): the ground is cut off with \(border) of 255", border <= 1)
+  expect("\(mood): there is no ground left below him: \(below)", below > 40)
+}
 
 // A pebble in his shadow gets light from around it, more on a light terminal, and is still darker than in the light.
 func pebble(isShaded: Bool) throws -> (light: Float, dark: Float) {
@@ -1434,33 +1448,102 @@ expect("the knocks change the stone", command.stage == 0 && command.blows == 0)
 expect("the knocks make chips", windows.allSatisfy { $0[Rig.workStonePart + 1..<Rig.litterParts.lowerBound].allSatisfy { length($0.rotation.columns.0) < 0.01 } })
 collect(command, "a long command")
 
-// A nod: one knock and a dip of the body, no hand up, then calm.
+// A step went well: he rises, with no hand up, and goes on with something small.
 for first in [Mood.idle, .thinking, .read, .search, .edit, .run, .waiting, .worry] {
   for (name, start) in begins {
     for wait in [Float(2.6), 3.3, 4.1] {
       var watch = start
       watch.show(first, wait)
-      let (begin, hits, body) = (watch.time, watch.hits.count, watch.last[0].position.y)
-      var (low, high, hand): (Float, Float, Float) = (9, 0, 0)
-      for step in 0..<20 {
-        watch.show(.nod, 0.1)
-        low = min(low, watch.last[0].position.y)
-        high = max(high, watch.last[0].position.y)
+      let (begin, from, up) = (watch.time, watch.last[0].position.y, max(watch.right.y, watch.left.y))
+      let chest = { (w: Watch) in w.last[0].position.y }
+      var (high, hand, wide, tall, start): (Float, Float, Float, Float, Float) = (0, 0, 0, 0, 9)
+      while watch.time < begin + 3 {
+        watch.show(.nod, 1 / 60)
+        let now = watch.time - begin
+        high = max(high, chest(watch))
+        // Hands that he had up come down first.
+        if start == 9 && (chest(watch) > from + 0.015 || max(watch.right.y, watch.left.y) < up - 0.08) { start = now }
+        if chest(watch) > Rig.standHeight + 0.09 { tall += 1 / 60 }
         // It may come down from where it was.
-        if step > 6 { hand = max(hand, watch.right.y, watch.left.y) }
+        if now > 0.75 { (hand, wide) = (max(hand, watch.right.y, watch.left.y), max(wide, watch.right.x, -watch.left.x)) }
       }
       let what = "\(name), a nod after \(wait) s of \(first)"
-      let knocks = watch.hits[hits...]
-      expect("\(what): \(knocks.count) knocks", knocks.count == 1)
-      if let last = knocks.last { note("late-knock", last.time - begin, what) }
-      expect("\(what): he moves from \(low) to \(high)", high - low > 0.05 && high < max(body, Rig.standHeight) + 0.12)
-      expect("\(what): a hand at \(hand)", hand < 1.45)
-      let count = watch.hits.count
-      watch.show(.nod, 4)
-      expect("\(what): not calm after it", watch.hits.count == count && watch.isAtIt(.nod) == nil)
+      if isVerbose { print("step passed", what, "starts", start, "high", high, "tall", tall, "hand", hand, "wide", wide) }
+      note("late-rise", start, what)
+      expect("\(what): he gets up to \(high)", high > Rig.standHeight + 0.10 && high < Rig.standHeight + 0.22)
+      expect("\(what): he stands tall for \(tall) s", tall > 0.7 && tall < 1.5)
+      expect("\(what): a hand at \(hand) and \(wide)", hand < 1.45 && wide < 0.95)
+      // Then something small goes on, and it never stops.
+      var (still, longest) = (Float(0), Float(0))
+      for _ in 0..<(8 * 30) {
+        let before = watch.last
+        watch.show(.nod, 1 / 30)
+        let moved = (0..<Rig.hammerPart).map { distance(watch.last[$0].position, before[$0].position) }.max()!
+        still = moved < 0.002 ? still + 1 / 30 : 0
+        longest = max(longest, still)
+      }
+      note(first == .edit || first == .run ? "frozen" : "frozen-empty", longest, what)
+      expect("\(what): not at it later, \(watch.isAtIt(.nod) ?? "")", watch.isAtIt(.nod) == nil && chest(watch) < Rig.standHeight + 0.05)
       collect(watch, what)
     }
   }
+}
+
+// The same soon after he has shown a stone: it lies in front of him again, and he will not work on it any more.
+let shownNods: [(work: Float, cheer: Mood, wait: Float)] = [Float(6), 10, 16].flatMap { work in
+  [Mood.done, .happy].flatMap { cheer in [Float(0.8), 1.4, 2.0, 2.6].map { (work, cheer, $0) } }
+}
+for (i, longest) in all(shownNods.count, { i -> Float in
+  var watch = Watch()
+  watch.show(.idle, 2)
+  watch.show(.edit, shownNods[i].work)
+  watch.show(shownNods[i].cheer, 7)
+  watch.show(.edit, shownNods[i].wait)
+  var (still, longest) = (Float(0), Float(0))
+  for _ in 0..<(9 * 30) {
+    let before = watch.last
+    watch.show(.nod, 1 / 30)
+    let moved = (0..<Rig.hammerPart).map { distance(watch.last[$0].position, before[$0].position) }.max()!
+    still = moved < 0.002 ? still + 1 / 30 : 0
+    longest = max(longest, still)
+  }
+  return longest
+}).enumerated() {
+  let nod = shownNods[i]
+  note("frozen-shown", longest, "a nod after \(nod.work) s of edit, \(nod.cheer) and \(nod.wait) s of edit")
+}
+
+// Down off his shell again: from every carved stone his arm goes there and back without a jump of its elbow.
+let elbowEnd: Float = {
+  let parts = Rig().parts()
+  let (upper, lower) = (parts[10], parts[11])
+  let down = upper.rotation.columns.1 * 0.3
+  return distance(upper.position + down, lower.position) < distance(upper.position - down, lower.position) ? 1 : -1
+}()
+let fetches: [(work: Float, cheer: Mood, wait: Float, next: Mood)] = [Float(4), 7, 10, 13, 17].flatMap { work in
+  [Mood.done, .happy].flatMap { cheer in
+    [Float(1.5), 3, 5].flatMap { wait in moods.filter { $0 != cheer }.map { (work, cheer, wait, $0) } }
+  }
+}
+for (i, step) in all(fetches.count, { i -> Float in
+  var watch = Watch(seed: 7)
+  watch.show(.idle, 2)
+  watch.show(.edit, fetches[i].work)
+  let elbow = { (w: Watch) in
+    w.last[10].position + w.last[10].rotation.columns.1 * stoneHalfSizes[w.last[10].mesh].y * elbowEnd
+  }
+  var (step, last) = (Float(0), elbow(watch))
+  for (mood, seconds) in [(fetches[i].cheer, fetches[i].wait), (fetches[i].next, 2.6)] {
+    for _ in 0..<Int(seconds * 30) {
+      watch.show(mood, 1 / 30)
+      step = max(step, distance(elbow(watch), last))
+      last = elbow(watch)
+    }
+  }
+  return step
+}).enumerated() {
+  let fetch = fetches[i]
+  note("elbow-step", step, "\(fetch.work) s of edit, \(fetch.wait) s of \(fetch.cheer), then \(fetch.next)")
 }
 
 /// How far out the points of a part are: 1 is the edge of a picture 384 to 340. Sideways, and at the lower edge.
@@ -1501,9 +1584,105 @@ func cheers(_ start: Watch, _ what: String) -> Float {
   if isVerbose { print("cheer", what, "body", high, "feet", foot, "hands", hands, "down after", low ?? 99) }
   expect("\(what): the hands get only to \(hands)", hands > 1.7)
   expect("\(what): \(watch.isAtIt(.happy) ?? "")", watch.isAtIt(.happy) == nil)
-  if foot < 0.02 { expect("\(what): it takes him \(low ?? 99) s", (low ?? 99) < 1.5) }
+  if foot < 0.02 { expect("\(what): it takes him \(low ?? 99) s", (low ?? 99) < 1.7) }
   collect(watch, what)
   return foot
+}
+extension Watch {
+  /// How much of the left hand shows, seen from the camera, from 0 to 1. The stone in it does not count.
+  static func visibleHand(_ parts: [Part]) -> Float {
+    let shell = ShellSpace(position: parts[0].position, rotation: parts[0].rotation)
+    var (open, count) = (0, 0)
+    for part in leftHand {
+      for i in 0..<16 {
+        let (y, angle) = (1 - (Float(i) + 0.5) / 8, Float(i) * 2.39996)
+        let around = (1 - y * y).squareRoot()
+        let out = Vec3(cos(angle) * around, y, sin(angle) * around) * stoneHalfSizes[parts[part].mesh]
+        let start = parts[part].position + parts[part].rotation * out
+        let toCamera = normalize(Camera.eye - start)
+        count += 1
+        let isHidden = (2...75).contains { k in
+          let p = start + toCamera * Float(k) * 0.04
+          return shell.depth(of: p) > 0 || (1..<Rig.hammerPart).contains { !leftHand.contains($0) && gap(parts[$0], p) < 0 }
+        }
+        if !isHidden { open += 1 }
+      }
+    }
+    return Float(open) / Float(count)
+  }
+  /// How far apart the ends of the fingers of a hand are, on average.
+  static func fingerSpread(_ parts: [Part], arm: Int) -> Float {
+    let tips = [2, 4, 6].map { parts[arm * 9 + 3 + $0] }.map { $0.position + $0.rotation.columns.1 * stoneHalfSizes[$0.mesh].y }
+    return (distance(tips[0], tips[1]) + distance(tips[1], tips[2]) + distance(tips[2], tips[0])) / 3
+  }
+}
+// The payoff: on every way to his shell and down again the stone and the hand with it are to be seen, whatever he did
+// before. And the stone is at rest up there soon: only a star, or nearly one, is worth a long celebration.
+struct Way {
+  var name = ""
+  /// The longest time without a good part of the stone, and without the hand.
+  var (stone, hand): (Float, Float) = (0, 0)
+  var rest: Float = 99
+  init(_ start: Watch, _ mood: Mood, _ seconds: Float, _ name: String) {
+    self.name = name
+    var watch = start
+    let begin = watch.time
+    var (noStone, noHand): (Float, Float) = (0, 0)
+    while watch.time < begin + seconds {
+      watch.show(mood, 1 / 30)
+      let isHeld = watch.rig.isCarrying
+      noStone = Watch.visiblePart(watch.last) < Self.goodPart ? noStone + 1 : 0
+      noHand = isHeld && Watch.visibleHand(watch.last) < Self.goodHand ? noHand + 1 : 0
+      (stone, hand) = (max(stone, noStone), max(hand, noHand))
+      if rest == 99 && watch.rig.isPerched && !isHeld && watch.left.y < 1.9 { rest = watch.time - begin }
+    }
+  }
+  static let (goodPart, goodHand): (Float, Float) = (0.35, 0.33)
+}
+let ways = all(stages.count * 9) { i -> Way in
+  let (stage, way) = (i / 9, i % 9)
+  let name = "stage \(stage)"
+  var start = stages[stage]
+  switch way {
+  case 0: return Way(start, .happy, stage < 3 ? 5 : 7, "\(name), good news")
+  case 1: return Way(start, .done, 3.5, "\(name), done")
+  case 2, 3, 4:
+    let first = [Mood.read, .run, .waiting][way - 2]
+    start.show(first, 3.3)
+    return Way(start, way == 3 ? .happy : .done, way == 3 ? 7 : 5, "\(name), up after \(first)")
+  case 5:
+    start.show(.read, 3.3)
+    return Way(start, .happy, stage < 3 ? 5 : 7, "\(name), good news after read")
+  default:
+    // Down again. For the next stone he hides this one behind him, and that is another check.
+    start.show(way == 6 ? .happy : .done, 7)
+    let next = [Mood.thinking, .idle, .read][way - 6]
+    return Way(start, next, 2.5, "\(name), down for \(next)")
+  }
+}
+for (i, way) in ways.enumerated() {
+  if isVerbose { print("way", way.name, "stone", way.stone, "hand", way.hand, "rest", way.rest) }
+  let isSwap = i / 9 == 5 && i % 9 == 8
+  if !isSwap { note("stone-unseen", way.stone, way.name); note("hand-unseen", way.hand, way.name) }
+  if [0, 3, 5].contains(i % 9) { note(i / 9 < 1 ? "late-rest-rough" : i / 9 < 3 ? "late-rest" : "late-rest-star", way.rest, way.name) }
+}
+// The cheer without the stone: closed fists, not the open hands that ask, and they stay up for a moment.
+for (stage, start) in stages.enumerated() {
+  for first in [Mood.idle, .read, .search] {
+    var watch = start
+    watch.show(.happy, 8)
+    if stage == 5 && first == .read { continue }  // that is a new stone
+    watch.show(first, 4)
+    var (highest, spread, held): (Float, Float, Float) = (0, 0, 0)
+    for _ in 0..<60 {
+      watch.show(.happy, 1 / 30)
+      highest = max(highest, watch.right.y)
+      if watch.right.y > 2.02 { (held, spread) = (held + 1 / 30, max(spread, Watch.fingerSpread(watch.last, arm: 0))) }
+    }
+    if isVerbose { print("fists", stage, first, "high", highest, "held", held, "spread", spread) }
+    expect("stage \(stage), good news after \(first): the fist is up for \(held) s", held > 0.38 && held < 0.75)
+    expect("stage \(stage), good news after \(first): the fingers are \(spread) apart", spread < 0.18)
+  }
 }
 var hops: [Float] = []
 for (stage, start) in stages.enumerated() {
@@ -1573,32 +1752,32 @@ let hardlyGone = all(120) { n -> Watch in
 for (n, watch) in hardlyGone.enumerated() { collect(watch, "called back at step \(n)") }
 for (i, watch) in calledBack.enumerated() { collect(watch, "called back after \(1.0 + Float(i % 60) / 60) s") }
 
-// The nod is a gesture of its own: he lifts the stone, knocks once, much firmer than while a command runs, and his body
-// goes down with it. His feet stay where they are.
+// With the stone on the ground he holds it up at his chest and the hammer stays low, his feet stay where they are, and
+// the stone is down again soon.
 for (name, start) in begins {
   for first in [Mood.idle, .edit, .run, .search] {
     var watch = start
     watch.show(first, 3.1)
-    let (begin, hits, ground) = (watch.time, watch.hits.count, watch.rig.stoneRest.y)
+    let (begin, ground) = (watch.time, watch.rig.stoneRest.y)
     let feet = (2..<5).map { watch.last[3 + 9 * $0].position.y }
-    var (lift, foot, body, ends): (Float, Float, [Float], Float) = (0, 0, [], 0)
-    for _ in 0..<(3 * 120) {
+    var (lift, foot, held, ends, tool): (Float, Float, Float, Float, Float) = (0, 0, 0, 0, 0)
+    for _ in 0..<(4 * 120) {
       watch.show(.nod, 1 / 120)
       let height = watch.stone.y - ground
       lift = max(lift, height)
-      if height > 0.01 { ends = watch.time - begin }
+      if height > 0.6 { held += 1 / 120 }
+      // It may come down from a blow.
+      if held > 0.3 && height > 0.6 { tool = max(tool, watch.hammer.y) }
+      if height > 0.02 { ends = watch.time - begin }
       if height > 0.03 { expect("\(name), nod after \(first): nothing holds the stone", distance(watch.left, watch.stone) < 0.55) }
       foot = max(foot, (2..<5).map { watch.last[3 + 9 * $0].position.y - feet[$0 - 2] }.min()!)
-      body.append(watch.last[0].position.y)
     }
-    let hit = watch.hits[hits...].map(\.size).max() ?? 0
-    let dip = body.max()! - body[body.firstIndex(of: body.max()!)!...].min()!
-    if isVerbose { print("nod", name, first, "lift", lift, "hit", hit, "dip", dip, "ends", ends) }
-    expect("\(name), nod after \(first): the stone gets up \(lift)", lift > 0.2)
-    expect("\(name), nod after \(first): the knock moves it \(hit)", hit > 0.012)
-    expect("\(name), nod after \(first): his body goes down \(dip)", dip > 0.10)
+    if isVerbose { print("nod", name, first, "lift", lift, "held", held, "ends", ends, "hammer", tool) }
+    expect("\(name), nod after \(first): the stone gets up \(lift)", lift > 0.8 && lift < 1.0)
+    expect("\(name), nod after \(first): he holds it up for \(held) s", held > 0.75 && held < 1.4)
+    expect("\(name), nod after \(first): the hammer is at \(tool)", tool < 0.75)
     expect("\(name), nod after \(first): his feet go up \(foot)", foot < 0.05)
-    expect("\(name), nod after \(first): it takes \(ends) s", ends < 2.2)
+    expect("\(name), nod after \(first): it takes \(ends) s", ends < 3.2)
   }
 }
 
@@ -1768,6 +1947,46 @@ for (stage, start) in stages.enumerated().dropFirst() {
     expect("no swap at stage \(stage) for \(kind)", swapper.swaps == 1)
   }
 }
+
+// The blow lands when the hammer is there: in the step in which the stone changes and jerks the hammer touches it, by the
+// distance of their points, and it was never faster than in the last frame before that. The same for the light ones.
+let stonePoints = (0...MeshSlot.lastStage).map { allPoints(of: MeshSlot.workStone(stage: $0)) }
+let hammerSkin = allPoints(of: MeshSlot.hammerStone)
+func hammerRoom(_ parts: [Part], to stone: Part) -> Float {
+  let hammer = parts[Rig.hammerPart]
+  let near = hammerSkin.map { stone.rotation.transpose * (hammer.position + hammer.rotation * $0 - stone.position) }
+    .sorted { $0.y < $1.y }.prefix(400)
+  return near.map { a in stonePoints[Watch.stage(stone)].map { distance_squared($0, a) }.min()! }.min()!.squareRoot()
+}
+struct Landing { var (stage, isHard, room, last, best, name) = (0, false, Float(0), Float(0), Float(0), "") }
+let landings = all(24) { n -> [Landing] in
+  var (watch, found, hammers) = (Watch(seed: UInt32(n)), [Landing](), [Part]())
+  watch.show(.idle, 1 + 0.1 * Float(n % 5))
+  watch.show(.edit, 0)
+  for _ in 0..<(45 * 120) {
+    let (before, wasHit) = (watch.last, watch.rig.impact)
+    watch.step()
+    hammers.append(watch.last[Rig.hammerPart])
+    guard watch.rig.impact > 0.3 && watch.rig.impact > wasHit else { continue }
+    // How fast the end that hits it was, in frames of 1/30 s, counted back from the contact.
+    let half = stoneHalfSizes[MeshSlot.hammerStone].y * (hammers.last!.rotation.columns.1.y < 0 ? 1 : -1)
+    let ends = hammers.suffix(33).map { $0.position + half * $0.rotation.columns.1 }
+    let frames = (0..<8).map { distance(ends[ends.count - 1 - 4 * $0], ends[ends.count - 5 - 4 * $0]) * 30 }
+    // Without the jerk that the blow itself gives the stone.
+    var stone = watch.last[Rig.workStonePart]
+    stone.position = before[Rig.workStonePart].position
+    found.append(Landing(stage: watch.stage, isHard: watch.rig.impact > 0.65, room: hammerRoom(watch.last, to: stone),
+      last: frames[0], best: frames.max()!, name: "seed \(n) at \(watch.time) s"))
+  }
+  return found
+}.flatMap { $0 }
+for landing in landings {
+  note(landing.isHard ? "early-blow" : "early-tap", landing.room, landing.name)
+  if isVerbose && landing.isHard && landing.best > landing.last { print("slow end", landing) }
+  if landing.isHard { note("slow-end", landing.best / landing.last, landing.name) }
+}
+if isVerbose { print("landings", landings.count, "hard", landings.filter(\.isHard).count, "speed", landings.filter(\.isHard).map(\.last).min()!) }
+expect("only \(landings.count) blows land", landings.count > 300)
 
 // Asked in the middle of a swing he drops the hammer. It falls clear of him, tips over and lies still, and he takes it
 // up from there when he goes on.
@@ -2028,7 +2247,7 @@ let limits: [String: Float] = [
   // The rough stone is round below and lies a little in the ground.
   "rough-sunk": 0.065, "sunk": 0.022, "slip": 0.03, "regrip": 0.1, "pierced": 0.07, "held-pierced": 0.065, "loose": 0.01,
   // A stone that he lifts off his shell or puts there turns a little in his hand.
-  "in-shell": 0.075, "rough-in-shell": 0.13, "on-shell": 0.03, "rough-on-shell": 0.11, "in-limb": 0.07, "slides": 0.001, "gap": 0, "late-asking": 2.0, "late-drop": 1.25, "late-release": 0.65, "hidden": 0.4, "late-kind": 6, "late-knock": 1.7, "hammer-sunk": 0.055, "stone-aside": 0.98, "late-gone": 1.65, "late-hit": 0.02, "burst-in-shell": 0.16, "burst-rough-in-shell": 0.145, "burst-held-pierced": 0.07, "hammer-in-shell": 0.02, "hammer-jump": 0.12, "hammer-start": 0.01, "hammer-spin": 13, "hidden-forearm": 0.5, "long-hidden": 0.13,
+  "in-shell": 0.075, "rough-in-shell": 0.13, "on-shell": 0.03, "rough-on-shell": 0.11, "in-limb": 0.07, "slides": 0.001, "gap": 0, "late-asking": 2.0, "late-drop": 1.25, "late-release": 0.65, "hidden": 0.4, "late-kind": 6, "hammer-sunk": 0.055, "stone-aside": 0.98, "late-gone": 1.65, "late-hit": 0.02, "late-rise": 0.21, "stone-unseen": 3, "hand-unseen": 3, "late-rest": 4, "late-rest-rough": 5, "late-rest-star": 5.7, "frozen": 0.5, "frozen-empty": 2.0, "frozen-shown": 2.0, "elbow-step": 0.33, "early-blow": 0.03, "early-tap": 0.03, "slow-end": 1.0, "burst-in-shell": 0.16, "burst-rough-in-shell": 0.145, "burst-held-pierced": 0.07, "hammer-in-shell": 0.02, "hammer-jump": 0.12, "hammer-start": 0.01, "hammer-spin": 13, "hidden-forearm": 0.5, "long-hidden": 0.13,
   // One of 150 points is less than a pixel.
   "visible-swap": 0.01,
 ]
