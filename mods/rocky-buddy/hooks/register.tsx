@@ -201,6 +201,7 @@ const LINES: Record<Mood, string> = {
   waiting: 'need you, question?',
 }
 const DONE = 'done done done'
+const YOUR_TURN = 'stopped: your turn' // only while nothing else is known to work
 const YES_OR_NO = 'need you: yes, no?'
 // With fullscreen rendering the side pane draws in 23 columns: this much of a line is
 // seen. A fixed line fits; a name in one is cut, never the words after it.
@@ -245,6 +246,8 @@ const dropAll = (agentId: string | undefined) => {
   for (const [id, call] of [...calls]) if (call.agentId === agentId) drop(id)
 }
 const lineFor = (m: Shown) => {
+  // (Friends that count are shown over an idle Rocky, so none does here.)
+  if (m.mood === 'idle' && m.rest === 'stopped' && isIdle) return YOUR_TURN
   if (m.mood === 'idle') return m.rest === 'turn' ? lastWords || LINES.thinking : (RESTS.get(m.rest) ?? LINES.idle)
   if (m.waiting === 'permission') return needLine()
   const said = typeof m.detail === 'string' ? clean(m.detail, MAX_LINE) : ''
@@ -309,7 +312,8 @@ const shownMood = (stored: RockyMood, now: number, friends?: unknown): Shown => 
 }
 
 // What the helper is told of it. Idle is for a session without a turn: while one
-// runs he stays at work, however long ago that was said.
+// runs he stays at work, however long ago that was said, and a worry is only a
+// stumble: he goes on by himself.
 const WORKS: readonly unknown[] = ['read', 'search', 'edit', 'run'] satisfies Work[]
 const poseOf = (m: Shown): HelperMood => {
   switch (m.mood) {
@@ -318,7 +322,11 @@ const poseOf = (m: Shown): HelperMood => {
     case 'happy':
       return m.atEnd === true ? 'happy' : 'nod'
     case 'idle':
-      return m.rest === 'turn' ? 'working run' : m.rest === 'done' || m.rest === 'friends' ? 'done' : 'idle'
+      if (m.rest === 'turn') return 'working run'
+      if (m.rest === 'stopped') return 'stopped'
+      return m.rest === 'done' || m.rest === 'friends' ? 'done' : 'idle'
+    case 'worry':
+      return m.rest === 'turn' ? 'stumble' : 'worry'
     default:
       return m.mood
   }
@@ -1123,6 +1131,7 @@ const returnToPane = ($: Ticking) => {
 // when asked. A menu the person opened is no question.
 let waitsFor: RockyMood['waiting'] = ''
 let isBusy = false // or waiting: an idle event is still to come
+let isIdle = false // it said so: neither of the two is true before anything is known
 let isPermission = false // the question is about a call, not the sandbox or a worker
 let isCaughtUp = false // no question is open from before this load, whose call he would not know
 const unanswered = () => [...calls.values()].filter(call => call.need !== undefined)
@@ -1145,7 +1154,8 @@ let changes = 0 // events heard, so an answer that one overtook is dropped
 // have waited too, nobody knows how long, so it has no time.
 const hear = (state: SessionState | undefined): Call | undefined => {
   const wasPermission = isPermission
-  isBusy = state !== undefined && state.status !== 'idle'
+  isIdle = state?.status === 'idle'
+  isBusy = state !== undefined && !isIdle
   const isAsked = state?.status === 'waiting' && state.waitingFor !== 'dialog open'
   isPermission = isAsked && state.waitingFor === 'permission prompt'
   waitsFor = !isAsked ? '' : YES_OR_NO_ASKS.includes(state.waitingFor) ? 'permission' : 'question'
@@ -1555,8 +1565,14 @@ export const register: Register = (on, options) => {
   })
 
   // The helper ends with the session (Claude Code itself often ends it first).
-  // After a /clear or a /resume the process goes on, and the pane with it.
+  // After a /clear or a /resume the process goes on, and the pane with it. No
+  // session.start follows a /clear: he is ready again here, and an end of the old
+  // turn that is still to come is late.
   on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      mainTurn = ''
+      await apply($, m => ({ mood: 'idle', detail: '', gen: m.gen + 1, rest: 'ready' })).catch(quiet)
+    }
     if (e.reason !== 'clear' && e.reason !== 'resume') await stopLive($, true).catch(quiet)
     return next(e)
   })

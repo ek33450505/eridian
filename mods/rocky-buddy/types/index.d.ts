@@ -5,8 +5,10 @@ export type Mood = OwnMood | 'waiting'
 // What he works at: only these fixed words ever go to the helper.
 export type Work = 'read' | 'search' | 'edit' | 'run'
 // A mood as the helper (renderer/) is told it. A `nod` is good news on the way,
-// `happy` the end of an answered turn, and `done` what follows that.
-export type HelperMood = 'idle' | 'done' | 'thinking' | `working ${Work}` | 'worry' | 'nod' | 'happy' | 'waiting'
+// `happy` the end of an answered turn, and `done` what follows that; `stopped` is
+// the rest after a turn that did not finish. A `stumble` is a worry while the main
+// turn runs, for he goes on by himself; `worry` is one while none does.
+export type HelperMood = 'idle' | 'done' | 'stopped' | 'thinking' | `working ${Work}` | 'stumble' | 'worry' | 'nod' | 'happy' | 'waiting'
 
 // `gen` rises at each main turn.start and
 // turn.complete: a tool call that settles under another gen than it started in

@@ -16,7 +16,7 @@ struct PackedVertex {
 struct Instance {
   float4x4 transform;
   float3x3 rotation;
-  uint firstVertex, firstIndex, material, isGraded;
+  uint firstVertex, firstIndex, material, isGraded;  // isGraded: see Tracer.swift
   float4 gain;     // rgb gain, saturation
   float4 uvRange;  // low, size
 };
@@ -61,6 +61,12 @@ constant float3 groundColor = float3(0.135, 0.108, 0.085);
 // The soft light of the surroundings on a loose stone where the key light does not reach it. It is neutral and has no
 // strip light, unlike `environment`: that would give a dark stone a blue, wet rim.
 constant float shadeLight = 0.70;
+// The same for the top of his body where another stone keeps the key light off: the arm that lifts a stone onto his
+// back, or that stone. Without it such a shadow is as black as a dark terminal, and a piece of him seems to be missing.
+// It is warm, because the outline light alone would tint the shadow blue.
+constant float3 bodyShadeLight = float3(0.56, 0.48, 0.39);
+// How much of it comes without asking whether the way to the sky is free. More flattens the shadow, less makes it noisy.
+constant float evenShare = 0.6;
 // How bright a white floor is in the open, and how much of it his own stones get.
 constant float whiteFloor = 0.9;
 constant float bodyFloorShare = 0.08;
@@ -161,6 +167,17 @@ static bool isOpen(thread const Scene &scene, float3 origin, float3 direction) {
   shadow.accept_any_intersection(true);
   return shadow.intersect(ray(origin, direction, rayStart, 20), scene.stones).type
       == intersection_type::none;
+}
+
+// How far another stone keeps the light off: 1 where its shadow falls from some way off, 0 in the open and where the
+// two touch. A crack lies in the shadow of its own stone and gets 0 too, so it stays black.
+static float shadeOfAnother(thread const Scene &scene, uint instance, float3 origin, float3 direction) {
+  SceneIntersector nearest;
+  nearest.assume_geometry_type(geometry_type::triangle);
+  nearest.force_opacity(forced_opacity::opaque);
+  auto hit = nearest.intersect(ray(origin, direction, rayStart, 20), scene.stones);
+  if (hit.type == intersection_type::none || hit.instance_id == instance) return 0;
+  return smoothstep(0.03, 0.12, hit.distance);
 }
 
 // MARK: Stone surfaces
@@ -315,6 +332,7 @@ struct Path {
   float4 surface;  // of the first thing it hits, see TracedPixel
   float4 normal;
   float fill;         // how much of `shadeLight` that gets: 0 if it is no loose stone or not in the shade
+  half3 skyLight;     // what the path finds where it leaves the scene; half, as a larger path costs time
   float3 light;       // already multiplied by alpha
   float floorLight;   // see TracedPixel
   float3 throughput;  // how much of the light it finds next still reaches the camera
@@ -360,9 +378,9 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
     return false;
   }
   if (!isStone) {
-    // Only loose stones in the shade get light from the sky. His body and what the key light reaches are balanced
-    // without it, and would turn pale and flat.
-    if (path.fill > 0) path.light += path.throughput * shadeLight * path.fill;
+    // Only loose stones in the shade and cast shadows on top of his body get light from the sky. The rest of him and
+    // what the key light reaches are balanced without it, and would turn pale and flat.
+    path.light += path.throughput * float3(path.skyLight);
     return false;
   }
 
@@ -378,12 +396,25 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
   }
   float3 view = -direction;
   path.origin += direction * hit.distance + surface.faceNormal * 0.0008;
-  float3 key = directLight(
-      scene, surface, path.origin, view, keyLightDirection(u, random.next2()), u.keyColor.rgb);
+  float3 toKey = keyLightDirection(u, random.next2());
+  float3 key = directLight(scene, surface, path.origin, view, toKey, u.keyColor.rgb);
   path.light += path.throughput * key;
-  if (path.bounce == 0 && !scene.instances[hit.instance_id].isGraded && all(key == 0)) {
-    // Less on the sides that face away from the key light, so the stone keeps its shape.
-    path.fill = 0.5 + 0.5 * dot(surface.normal, u.keyDirection.xyz);
+  const device Instance &stone = scene.instances[hit.instance_id];
+  if (path.bounce == 0 && all(key == 0)) {
+    if (!stone.isGraded) {
+      // Less on the sides that face away from the key light, so the stone keeps its shape.
+      path.fill = 0.5 + 0.5 * dot(surface.normal, u.keyDirection.xyz);
+      path.skyLight = half3(shadeLight * path.fill);
+    } else if (stone.isGraded == 2) {
+      // Nothing on the sides that face away from the key light or down: they are dark at all times.
+      float facing = min(dot(surface.normal, toKey), dot(surface.faceNormal, toKey))
+          * smoothstep(0.0, 0.5, surface.normal.y);
+      if (facing > 0) {
+        float3 shade = bodyShadeLight * facing * shadeOfAnother(scene, hit.instance_id, path.origin, toKey);
+        path.light += path.throughput * surface.albedo * shade * evenShare;
+        path.skyLight = half3(shade * (1 - evenShare));
+      }
+    }
   }
   // Every second sample is enough for a light this faint, so it counts double there.
   if (path.bounce == 0 && random.sample % 2 == 0) {
@@ -452,7 +483,7 @@ static Path cameraPath(constant Uniforms &u, uint2 pixel, thread Random &random)
   float3 origin = u.eye.xyz + u.right.xyz * (lensRadius * cos(lensAngle))
       + u.up.xyz * (lensRadius * sin(lensAngle));
   return Path{
-      origin, normalize(focus - origin), float4(0), float4(0), 0, float3(0), 0, float3(1), 0, 0, 0};
+      origin, normalize(focus - origin), float4(0), float4(0), 0, half3(0), float3(0), 0, float3(1), 0, 0, 0};
 }
 
 kernel void trace(

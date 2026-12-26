@@ -68,14 +68,14 @@ describe('power', () => {
   const calm = { mood: 'idle', quietMs: 0, focus: 'focused', battery: false, still: false } as const
 
   test('30 while something happens, 15 when idle', () => {
-    for (const mood of ['thinking', 'working read', 'working search', 'working edit', 'working run', 'worry', 'nod', 'happy'] as const) {
+    for (const mood of ['thinking', 'working read', 'working search', 'working edit', 'working run', 'stumble', 'worry', 'nod', 'happy'] as const) {
       expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 30, budget: POWER.mainsBudgetMs, paused: false })
     }
     expect(planFor(calm).fps).toBe(15)
   })
 
-  test('idle for 45 s pauses, and so does done; a mood that lasts never does', () => {
-    for (const mood of ['idle', 'done'] as const) {
+  test('idle for 45 s pauses, and so do done and stopped; a mood that lasts never does', () => {
+    for (const mood of ['idle', 'done', 'stopped'] as const) {
       expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 15, budget: POWER.mainsBudgetMs, paused: false })
       expect(planFor({ ...calm, mood, quietMs: 44_999 }).paused).toBe(false)
       expect(planFor({ ...calm, mood, quietMs: 45_000 }).paused).toBe(true)
@@ -306,6 +306,7 @@ const setUp = (on: On, options: Options = {}) => {
     sends: 0,
     isCellSlow: false,
     callWaits: undefined as Promise<void> | undefined,
+    isCallRefused: false,
     battery: 'AC',
     source: 'source',
     files,
@@ -360,6 +361,7 @@ const setUp = (on: On, options: Options = {}) => {
   on('turn.start', () => ({ turnId: 't1' }))
   on('tool.call', async (_, e) => {
     await seen.callWaits
+    if (seen.isCallRefused) return { result: {}, isError: true } as never
     const isMerge = 'command' in e && e.command === 'gh pr merge 1'
     return { result: {}, ...(isMerge ? { text: 'Merged pull request me/it#1 (x)' } : {}) } as never
   })
@@ -1029,7 +1031,7 @@ test('the kind stays with the words of a call: over a failure, and after an answ
   await $.session.state({ status: 'busy' })
   expect(await told()).toEqual(['working edit'])
   await face($, 'worry', 'hmm odd')
-  expect(await told()).toEqual(['worry'])
+  expect(await told()).toEqual(['stumble'])
 })
 
 test('a kind that is none of the four is never passed on', async ($, on) => {
@@ -1058,7 +1060,7 @@ test('friends that are counted are work of the kind run', async ($, on) => {
 
 for (const [what, play, first, ms] of [
   ['an edit', ($: Engine) => call($, 'Edit', { file_path: 'a.ts' }), 'working edit', 21_000],
-  ['a failure', ($: Engine) => face($, 'worry'), 'worry', 31_000],
+  ['a failure', ($: Engine) => face($, 'worry'), 'stumble', 31_000],
   ['good news', ($: Engine) => face($, 'happy'), 'nod', 7000],
 ] as const) {
   test(`${what} that has run out in the middle of a turn leaves him at work, not idle`, { timeoutMs: 20_000 }, async ($, on) => {
@@ -1140,6 +1142,202 @@ test('an answered turn: happy, then done until the next prompt', { timeoutMs: 20
   await $.turn.start({ text: 'more', turnId: 't2' })
   expect(await told()).toEqual(['thinking'])
 })
+
+const idles = async ($: Engine, seen: ReturnType<typeof setUp>) => {
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+}
+
+test('a turn broken off: stopped at once, a calm rest, until the next prompt', { timeoutMs: 20_000 }, async ($, on) => {
+  const { seen, told, pass, says } = await posing($, on)
+  await call($, 'Edit', { file_path: 'a.ts' })
+  expect(await told()).toEqual(['working edit'])
+  await ends($, 'aborted')
+  expect(await told()).toEqual(['stopped'])
+  expect(await says(/stopped stopped/)).toBe(true) // the session is still busy
+  expect(seen.helper().told.slice(-1)).toEqual(['fps 15'])
+  await idles($, seen)
+  expect(await told()).toEqual([]) // other words, the same pose
+  expect(await says(/stopped: your turn/)).toBe(true)
+  await pass(47_000)
+  expect(await told()).toEqual([])
+  expect(seen.helper().told.slice(-1)).toEqual(['pause'])
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  expect(await told()).toEqual(['thinking'])
+})
+
+test('a no and then Escape: the thinking face first, then stopped', { timeoutMs: 20_000 }, async ($, on) => {
+  on('tool.check', (_, e) => ({ decision: e.approver === 'person' ? 'ask' : 'allow' }) as never)
+  const { seen, told, pass, says } = await posing($, on)
+  let answer = () => {}
+  seen.callWaits = new Promise(resolve => (answer = resolve))
+  seen.isCallRefused = true
+  const asking = call($, 'Bash', { command: 'ls', tool_use_id: 'x' })
+  await settle()
+  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, approver: 'person', tool_use_id: 'x' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  expect((await told()).slice(-1)).toEqual(['waiting'])
+  answer()
+  await asking
+  await $.session.state({ status: 'busy' })
+  await ends($, 'aborted')
+  expect((await told()).slice(-1)).toEqual(['thinking'])
+  expect(await says(/okay: you said no/)).toBe(true)
+  await idles($, seen)
+  await pass(5000)
+  expect(await told()).toEqual(['stopped'])
+  expect(await says(/stopped: your turn/)).toBe(true)
+})
+
+test('a turn that failed: worry first, then stopped, until the next prompt', { timeoutMs: 20_000 }, async ($, on) => {
+  const { seen, told, pass, says } = await posing($, on)
+  await ends($, 'error')
+  expect(await told()).toEqual(['worry'])
+  await idles($, seen)
+  await pass(21_000)
+  expect(await told()).toEqual(['stopped'])
+  expect(await says(/stopped: your turn/)).toBe(true)
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  expect(await told()).toEqual(['thinking'])
+})
+
+test('a command that fails in the middle of a turn: he stumbles, and works on', { timeoutMs: 20_000 }, async ($, on) => {
+  const { seen, told, pass, says } = await posing($, on)
+  seen.isCallRefused = true
+  await call($, 'Bash', { command: 'make' })
+  expect((await told()).slice(-1)).toEqual(['stumble'])
+  expect(await says(/worry: Bash failed/)).toBe(true)
+  await pass(21_000)
+  expect(await told()).toEqual(['working run'])
+  await call($, 'Bash', { command: 'make' })
+  expect((await told()).slice(-1)).toEqual(['stumble'])
+  seen.isCallRefused = false
+  await call($, 'Edit', { file_path: 'a.ts' })
+  expect(await told()).toEqual(['working edit'])
+})
+
+// The turn ends while the worry still shows: his own gives way, one the assistant set holds until its time is over.
+for (const [reason, own, after] of [
+  ['answer', 'happy', 'done'],
+  ['aborted', 'stopped', 'stopped'],
+  ['error', 'worry', 'stopped'],
+] as const) {
+  test(`a stumble at a turn that ended by ${reason}`, { timeoutMs: 20_000 }, async ($, on) => {
+    const { seen, told, pass } = await posing($, on)
+    seen.isCallRefused = true
+    await call($, 'Bash', { command: 'make' })
+    expect((await told()).slice(-1)).toEqual(['stumble'])
+    await ends($, reason)
+    expect(await told()).toEqual([own])
+    await pass(21_000)
+    expect(await told()).toEqual(own === after ? [] : [after])
+  })
+
+  test(`a worry of the assistant at a turn that ended by ${reason}`, { timeoutMs: 20_000 }, async ($, on) => {
+    const { told, pass, says } = await posing($, on)
+    await face($, 'worry', 'hmm odd')
+    expect(await told()).toEqual(['stumble'])
+    await ends($, reason)
+    expect(await told()).toEqual(['worry'])
+    expect(await says(/hmm odd/)).toBe(true)
+    await pass(31_000)
+    expect(await told()).toEqual([after])
+  })
+}
+
+test('a stuck friend is a stumble while the turn runs, and a worry after it', { timeoutMs: 20_000 }, async ($, on) => {
+  const { told } = await posing($, on)
+  await spawns($)
+  await settle()
+  await agentEnds($, 'Status: BLOCKED')
+  expect((await told()).slice(-1)).toEqual(['stumble'])
+  await $.turn.start({ text: 'more', turnId: 't1' })
+  await spawns($)
+  await settle()
+  await ends($)
+  await told()
+  await $.turn.complete({ turnId: 'sub', agentId: 'a2', answer: 'Status: BLOCKED', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  expect((await told()).slice(-1)).toEqual(['worry'])
+})
+
+test('a stumble in a turn whose end was missed is a worry once the session is idle', async ($, on) => {
+  const { seen, told } = await posing($, on)
+  await face($, 'worry', 'hmm odd')
+  expect(await told()).toEqual(['stumble'])
+  await endsUnseen($, seen)
+  await told()
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  expect((await told()).slice(-1)).toEqual(['worry'])
+})
+
+test('where the state of the session is not known, he does not say whose turn it is', async ($, on) => {
+  const { seen, says, told } = await posing($, on)
+  seen.info = async () => undefined
+  await ends($, 'aborted')
+  await $.command.run({ command: 'rocky', args: '' } as never) // asks for the state
+  await told()
+  expect(await says(/stopped stopped/)).toBe(true)
+})
+
+const swaps = ($: Engine, reason: string) => $.session.end({ reason, sessionId: 's1', resume: 's1' } as never)
+
+for (const [reason, pose] of [['answer', 'done'], ['aborted', 'stopped']] as const) {
+  test(`a /clear after a turn that ended by ${reason} starts afresh; a /resume does not`, { timeoutMs: 20_000 }, async ($, on) => {
+    const { told, pass, says } = await posing($, on)
+    await ends($, reason)
+    await pass(5000)
+    expect((await told()).slice(-1)).toEqual([pose])
+    await swaps($, 'resume')
+    expect(await told()).toEqual([])
+    await swaps($, 'clear')
+    expect(await told()).toEqual(['idle'])
+    expect(await says(/ready ready/)).toBe(true)
+  })
+}
+
+test('the end of a turn that a /clear cut comes late, and changes nothing; the next turn counts', async ($, on) => {
+  const { told, says } = await posing($, on)
+  await call($, 'Edit', { file_path: 'a.ts' })
+  await told()
+  await swaps($, 'clear')
+  expect(await told()).toEqual(['idle'])
+  await ends($, 'aborted')
+  expect(await told()).toEqual([])
+  expect(await says(/ready ready/)).toBe(true)
+  await $.turn.start({ text: 'more', turnId: 't1' })
+  expect(await told()).toEqual(['thinking'])
+  await ends($)
+  expect(await told()).toEqual(['happy'])
+})
+
+// What a reload finds in the store.
+for (const [rest, mood, pose, words, until = 0] of [
+  ['turn', 'idle', 'working run', /hmm hmm hmm/],
+  ['ready', 'idle', 'idle', /ready ready/],
+  ['', 'idle', 'idle', /\.\.\./],
+  ['nobody knows', 'idle', 'idle', /\.\.\./],
+  ['done', 'idle', 'done', /done done done/],
+  ['friends', 'idle', 'done', /done done done/],
+  ['stopped', 'idle', 'stopped', /stopped: your turn/],
+  ['stopped', 'worry', 'stopped', /stopped: your turn/], // its time has run out
+  ['turn', 'worry', 'stumble', /worry worry worry/, 1e15],
+  ['stopped', 'worry', 'worry', /worry worry worry/, 1e15],
+  ['done', 'worry', 'worry', /worry worry worry/, 1e15],
+] as [string, string, string, RegExp, number?][]) {
+  test(`a stored ${mood}${until > 0 ? ' that lasts' : ''} with the rest '${rest}' is ${pose} to the helper`, async ($, on) => {
+    const value = { mood, detail: '', gen: 3, until, friendStarts: [], waiting: '', rest, says: false, work: 'run', atEnd: false }
+    const seen = setUp(on)
+    if (rest !== 'turn') seen.info = async () => ({ status: 'idle' })
+    on('state.get', { plugin: 'rocky-buddy', key: 'mood' }, () => ({ value: { version: 1, value: { shape: 'mood-9', value } } }) as never)
+    await $.command.run({ command: 'rocky', args: '' } as never) // starts the ticker
+    const ui = await $.ui.mount(PANE)
+    await settle()
+    await ui.find({ type: 'Image' })
+    expect(seen.helper().told.filter(line => line.startsWith('mood '))).toEqual(pose === 'idle' ? [] : [`mood ${pose}`]) // it starts idle
+    expect(await ui.find({ type: 'Text', text: words })).toBeTruthy()
+  })
+}
 
 test('good news after the turn is a nod, and then he is done again', async ($, on) => {
   const { told, pass } = await posing($, on)
@@ -1258,13 +1456,13 @@ test('a reload after an answered turn is done at once', async ($, on) => {
   expect(await told()).toEqual(['done'])
 })
 
-for (const [reason, first] of [['aborted', 'idle'], ['error', 'worry']] as const) {
+for (const [reason, first, then] of [['aborted', ['stopped'], []], ['error', ['worry'], ['stopped']]] as const) {
   test(`a turn that ended by ${reason} is not done`, { timeoutMs: 20_000 }, async ($, on) => {
     const { told, pass } = await posing($, on)
     await ends($, reason)
-    expect(await told()).toEqual([first])
+    expect(await told()).toEqual(first)
     await pass(21_000)
-    expect((await told()).filter(mood => mood !== 'idle')).toEqual([])
+    expect(await told()).toEqual(then)
   })
 }
 
@@ -1289,7 +1487,7 @@ test('a turn that ends on a person\'s no is not done', async ($, on) => {
   await ends($)
   await pass(5000)
   const moods = await told()
-  expect(moods.slice(-1)).toEqual(['idle'])
+  expect(moods.slice(-1)).toEqual(['stopped'])
   expect(moods.filter(mood => mood === 'happy' || mood === 'done')).toEqual([])
 })
 
@@ -1332,8 +1530,8 @@ for (const reason of ['aborted', 'error']) {
 for (const mood of ['working', 'thinking']) {
   for (const [reason, first, last] of [
     ['answer', 'happy', 'done'],
-    ['aborted', 'idle', undefined],
-    ['error', 'worry', 'idle'],
+    ['aborted', 'stopped', undefined],
+    ['error', 'worry', 'stopped'],
   ] as const) {
     test(`a ${mood} face of the assistant gives way at a turn that ended by ${reason}`, { timeoutMs: 20_000 }, async ($, on) => {
       const { told, pass } = await posing($, on)

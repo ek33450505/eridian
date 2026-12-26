@@ -14,6 +14,7 @@ final class Tracer {
     var firstVertex: UInt32 = 0
     var firstIndex: UInt32 = 0
     var material: UInt32 = 0
+    /// 0 for a loose stone, 1 for his own, 2 for those on top, which get `bodyShadeLight`.
     var isGraded: UInt32 = 0
     var gain = SIMD4<Float>()
     var uvRange = SIMD4<Float>()
@@ -215,7 +216,8 @@ extension Tracer {
       let indices = try buffer(packed.reduce(0) { $0 + $1.indices.count })
       var meshes: [MeshInfo] = []
       var (vertexOffset, indexOffset) = (0, 0)
-      for mesh in packed {
+      for (slot, mesh) in packed.enumerated() {
+        let isOnTop = slot == MeshSlot.shell || (MeshSlot.upperLimb..<MeshSlot.lowerLimb).contains(slot)
         mesh.vertices.withUnsafeBytes {
           vertices.contents().advanced(by: vertexOffset).copyMemory(
             from: $0.baseAddress!, byteCount: $0.count)
@@ -233,7 +235,7 @@ extension Tracer {
             template: Instance(
               firstVertex: UInt32(vertexOffset / Asset.vertexSize),
               firstIndex: UInt32(indexOffset / 2), material: UInt32(mesh.material),
-              isGraded: mesh.isGraded ? 1 : 0, gain: SIMD4(mesh.gain, mesh.saturation),
+              isGraded: mesh.isGraded ? (isOnTop ? 2 : 1) : 0, gain: SIMD4(mesh.gain, mesh.saturation),
               uvRange: SIMD4(lowHalf: mesh.uvLow, highHalf: mesh.uvSize))))
         vertexOffset += mesh.vertices.count
         indexOffset += mesh.indices.count

@@ -56,6 +56,7 @@ export const planFor = (now: {
   const calm =
     now.mood === 'idle' ||
     now.mood === 'done' ||
+    now.mood === 'stopped' ||
     (now.mood === 'waiting' && now.quietMs >= POWER.waitingActiveMs) ||
     (isRunning && now.quietMs >= POWER.runningActiveMs)
   const fps = blurred ? POWER.blurredFps : calm ? POWER.idleFps : POWER.activeFps
