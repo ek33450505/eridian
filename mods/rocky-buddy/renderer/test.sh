@@ -52,6 +52,9 @@ solid_pixels_on_top() {
 # Only raised hands reach the top seventh of the picture.
 hands_are_up() { [[ "$(solid_pixels_on_top 128 14)" -gt 20 ]]; }
 hands_are_down() { [[ "$(solid_pixels_on_top 128 14)" -eq 0 ]]; }
+# Below that and above the shell there is room for one raised hand.
+one_hand_is_up() { hands_are_down && [[ "$(solid_pixels_on_top 128 17)" -gt 5 ]]; }
+no_hand_is_up() { [[ "$(solid_pixels_on_top 128 17)" -eq 0 ]]; }
 
 milliseconds() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
 
@@ -136,19 +139,21 @@ pass "no stone jumps"
 
 # He is heavy, but he reacts at once, also when moods interrupt each other at any moment: the lowest and the
 # highest value of each measurement. `rig --smooth` tells what they mean. The hammer stone may not move at all
-# without a hand around it.
+# without a hand around it. No limb sinks deeper into the shell than an arm does close to its
+# shoulder, and the rear knee stays out of sight. When he waits, one hand goes up and nothing else moves.
 awk '
   BEGIN {
     n = split("limb-step .01 .105 limb-speed 2 4.7 limb-jolt .1 1.65 reaction .015 1 first-strike 1.2 1.6 " \
-      "late-strike .1 1.25 loose-hammer 0 .001", t, " ")
+      "late-strike .1 1.25 loose-hammer 0 .001 limb-in-shell 0 .13 horn 0 .02 hasty-horn 0 .10 " \
+      "picture-side .5 .95 hand-up 1 1.4 other-limbs 0 .02", t, " ")
     for (i = 1; i <= n; i += 3) { low[t[i]] = t[i + 1]; high[t[i]] = t[i + 2] }
   }
   NF != 2 { next }
   $2 !~ /^[0-9]+\.[0-9]+$/ || !($1 in low) || $2 < low[$1] || $2 > high[$1] { print "not like stone: " $0; failed = 1 }
   { seen++ }
-  END { exit failed || seen != 7 }
+  END { exit failed || seen != 13 }
 ' "$work/smooth.txt" >"$work/err" || fail "his moves have no weight"
-pass "he moves like stone"
+pass "he moves like stone, around his body and not through it"
 
 "$app" rig >"$work/rig.txt"
 awk '
@@ -319,6 +324,11 @@ echo "mood happy" >&3
 within 20 hands_are_up || fail "he does not raise his hands when he is happy"
 echo "mood idle" >&3
 within 20 hands_are_down || fail "his hands stay up"
+within 20 no_hand_is_up || fail "a hand stays up"
+echo "mood waiting" >&3
+within 20 one_hand_is_up || fail "he does not raise one hand when he waits"
+echo "mood idle" >&3
+within 20 no_hand_is_up || fail "his hand stays up after waiting"
 pass "moods move him"
 
 # On a slow or busy Mac 30 frames a second may be too many, so 5 are compared to what it can do.
@@ -495,7 +505,7 @@ pass "a dead parent ends it"
 # --- Still pictures -------------------------------------------------------------------------------------------
 
 "$app" still --assets "$asset" --shader "$shader" --out "$work/still.png" --width 512 --height 512 \
-  --samples 16 --script "idle:0.5;working:0.45" >/dev/null 2>"$work/err" || fail "still does not work"
+  --samples 16 --script "waiting:2;working:0.45" >/dev/null 2>"$work/err" || fail "still does not work"
 [[ "$(sips -g pixelWidth -g pixelHeight "$work/still.png" | awk '/pixel/ { print $2 }' | xargs)" == "1024 512" ]] ||
   fail "the still has the wrong size"
 pass "still"

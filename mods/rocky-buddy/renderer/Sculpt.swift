@@ -142,6 +142,15 @@ private let recipes: [Recipe] = {
   return list
 }()
 
+/// Half the width, height and depth of every stone, in `MeshSlot` order.
+let stoneHalfSizes = recipes.map(\.halfSize)
+
+/// The flat sides the shell is cut to, in its own coordinates: a point is inside where its dot product with every
+/// one of them is below 1. The stone itself stays within a few hundredths of them.
+let shellSides: [Vec3] = SplitBlock(recipes[MeshSlot.shell].carving).planes.map {
+  $0 / recipes[MeshSlot.shell].halfSize
+}
+
 private let rockyColor = Vec3(0.215, 0.168, 0.122)
 
 func sculptStones(from scans: ScanLibrary) throws -> [Stone] {
@@ -209,7 +218,7 @@ private func fit(_ source: Mesh, _ recipe: Recipe) -> Mesh {
 /// A block of stone split along flat planes, about one unit in every direction from its centre.
 private struct SplitBlock {
   /// Directions that point away from the centre, divided by how far off the plane is.
-  private var planes: [Vec3] = []
+  private(set) var planes: [Vec3] = []
   /// How crisp the edges between the planes are.
   private var sharpness: Float
 

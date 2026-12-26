@@ -180,20 +180,14 @@ final class Tracer {
   }
 
   private func uniforms(frame: Int) -> Uniforms {
-    let (yaw, pitch): (Float, Float) = (0.14, 0.22)
-    let distance: Float = 8
-    let fieldOfView: Float = 0.405
-    let target = Vec3(0, 0.98, 0)
-    let forward = -Vec3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
-    let right = Vec3(cos(yaw), 0, -sin(yaw))
-    let up = cross(right, forward)
+    let (forward, right, up) = (Camera.forward, Camera.right, Camera.up)
     let key = normalize(right * -0.66 + Vec3(0, 0.88, 0) - forward * 0.34)
     return Uniforms(
-      eye: SIMD4(target - forward * distance, 0), right: SIMD4(right, 0), up: SIMD4(up, 0),
+      eye: SIMD4(Camera.eye, 0), right: SIMD4(right, 0), up: SIMD4(up, 0),
       forward: SIMD4(forward, 0),
       keyDirection: SIMD4(key, 0), keyColor: SIMD4(7.6, 6.7, 5.5, 0),
-      focalLength: Float(height) * 0.5 / tan(fieldOfView * 0.5), aperture: 0.075,
-      focusDistance: distance - 0.75,
+      focalLength: Float(height) * 0.5 / tan(Camera.fieldOfView * 0.5), aperture: 0.075,
+      focusDistance: Camera.distance - 0.75,
       frame: UInt32(truncatingIfNeeded: frame), samples: UInt32(samples),
       width: UInt32(width), height: UInt32(height))
   }
