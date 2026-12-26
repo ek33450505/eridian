@@ -126,7 +126,7 @@ pass "build"
 "$app" rig --smooth >"$work/smooth.txt"
 awk '
   BEGIN {
-    n = split("shell .10 2 work .026 7 hammer .49 23 back-upper .085 12 back-lower .075 5 back-knuckle .072 2 " \
+    n = split("shell .10 2 work .009 3 hammer .49 23 back-upper .085 12 back-lower .075 5 back-knuckle .072 2 " \
       "back-finger .075 6 front-upper .20 33 front-lower .36 20 front-knuckle .41 24 front-finger .48 26", t, " ")
     for (i = 1; i <= n; i += 3) { move[t[i]] = t[i + 1]; turn[t[i]] = t[i + 2] }
   }
@@ -140,18 +140,24 @@ pass "no stone jumps"
 # He is heavy, but he reacts at once, also when moods interrupt each other at any moment: the lowest and the
 # highest value of each measurement. `rig --smooth` tells what they mean. The hammer stone may not move at all
 # without a hand around it. No limb sinks deeper into the shell than an arm does close to its
-# shoulder, and the rear knee stays out of sight. When he waits, one hand goes up and nothing else moves.
+# shoulder, and the rear knee stays out of sight. `sway-horn` is stricter than the picture: at its limit the knee
+# only makes the shell's outline a pixel wider. When he waits, one hand goes up and nothing else moves.
+# Good news reaches him at any moment of his work. His blows are uneven, and each one gives the work stone a tiny
+# knock. The hand that turns that stone turns with it. In his worry he is never still for long, and never lively.
 awk '
   BEGIN {
     n = split("limb-step .01 .105 limb-speed 2 4.7 limb-jolt .1 1.65 reaction .015 1 first-strike 1.2 1.6 " \
-      "late-strike .1 1.25 loose-hammer 0 .001 limb-in-shell 0 .13 horn 0 .02 hasty-horn 0 .10 " \
-      "picture-side .5 .95 hand-up 1 1.4 other-limbs 0 .02", t, " ")
+      "late-strike .1 1.25 loose-hammer 0 .001 limb-in-shell 0 .145 raised-in-shell 0 .115 " \
+      "horn 0 .02 sway-horn 0 .125 hasty-horn 0 .10 picture-side .5 .95 hand-up 1 1.4 other-limbs 0 .02 " \
+      "early-cheer 1.6 2.05 late-cheer 1.6 2.05 blow-pause 1.05 1.3 blow-spread .10 .30 " \
+      "soft-jolt .004 .012 hard-jolt .008 .012 stone-rest 0 .0015 " \
+      "stone-turn 20 45 hand-slip 0 .03 worry-still 1 5 worry-move .02 .075", t, " ")
     for (i = 1; i <= n; i += 3) { low[t[i]] = t[i + 1]; high[t[i]] = t[i + 2] }
   }
   NF != 2 { next }
   $2 !~ /^[0-9]+\.[0-9]+$/ || !($1 in low) || $2 < low[$1] || $2 > high[$1] { print "not like stone: " $0; failed = 1 }
   { seen++ }
-  END { exit failed || seen != 13 }
+  END { exit failed || seen != 26 }
 ' "$work/smooth.txt" >"$work/err" || fail "his moves have no weight"
 pass "he moves like stone, around his body and not through it"
 
