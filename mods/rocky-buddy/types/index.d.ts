@@ -1,18 +1,25 @@
-export type Mood = 'idle' | 'thinking' | 'working' | 'worry' | 'happy'
+// The moods Rocky has of his own, which are the ones stored.
+export type OwnMood = 'idle' | 'thinking' | 'working' | 'worry' | 'happy'
+// `waiting` is only ever shown: over his own mood, while a person is asked.
+export type Mood = OwnMood | 'waiting'
 
-// `seq` rises with every mood change. `gen` rises at each main turn.start and
+// `gen` rises at each main turn.start and
 // turn.complete: a tool call that settles under another gen than it started in
 // writes nothing. `until` is the clock time the mood is shown until; later, it
 // reads as idle (nothing is written to expire it). `friendStarts` are the start
 // times of the subagents running: the bubble counts those started less than 30
-// minutes before the draw, entry by entry.
+// minutes before the draw, entry by entry. While `waiting`, the session waits
+// for the person, and Rocky is shown so. `rest` picks an idle Rocky's words: no
+// turn yet, a turn that finished, one that did not, or ''. While the main turn
+// runs it is 'turn', and his last words stay.
 export type RockyMood = {
-  mood: Mood
+  mood: OwnMood
   detail: string
-  seq: number
   gen: number
   until: number
   friendStarts: number[]
+  waiting: boolean
+  rest: '' | 'ready' | 'turn' | 'done' | 'stopped'
   // True when the assistant set this mood itself (rocky_mood): later tool-call
   // narration does not replace it while it lasts.
   says: boolean

@@ -15,6 +15,8 @@ export const POWER = {
   /** Something is happening. */
   activeFps: 30,
   idleFps: 15,
+  /** A question to the person is news for this long. Left open after that, it costs what idle does. */
+  waitingActiveMs: 5000,
   /** The terminal window is not in front. */
   blurredFps: 10,
   /** The most on battery. */
@@ -48,14 +50,15 @@ export const planFor = (now: {
   still: boolean
 }): Plan => {
   const blurred = now.focus === 'blurred'
-  const fps = blurred ? POWER.blurredFps : now.mood === 'idle' ? POWER.idleFps : POWER.activeFps
+  const calm = now.mood === 'idle' || (now.mood === 'waiting' && now.quietMs >= POWER.waitingActiveMs)
+  const fps = blurred ? POWER.blurredFps : calm ? POWER.idleFps : POWER.activeFps
   const rest = blurred ? POWER.blurredPauseMs : POWER.idlePauseMs
   return {
     mood: now.mood,
     fps: now.battery ? Math.min(fps, POWER.batteryFps) : fps,
     budget: now.battery ? POWER.batteryBudgetMs : POWER.mainsBudgetMs,
     // Twice the settling time: the still picture is taken in the second half.
-    paused: now.still ? now.quietMs >= 2 * STILL_SETTLE_MS : now.mood === 'idle' && now.quietMs >= rest,
+    paused: now.still ? now.quietMs >= 2 * STILL_SETTLE_MS : calm && now.quietMs >= rest,
   }
 }
 

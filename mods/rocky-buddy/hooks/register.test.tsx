@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On, UiBlitArgs } from 'claude-code'
+import type { On, SessionState, UiBlitArgs } from 'claude-code'
 
 import { agentOutcome, agentStatus, failCount, isPersonAsk } from './outcome'
 
@@ -89,7 +89,20 @@ const settle = async () => {
   }
 }
 
+// What the engine's record says the session is doing, and what its answer waits for.
+let stateNow: SessionState = { status: 'idle' }
+let holdState: Promise<void> | undefined
+
 const world = (on: On, home = HOME) => {
+  stateNow = { status: 'idle' }
+  const hold = holdState
+  holdState = undefined
+  on('session.info', async () => {
+    const state = stateNow // as it was asked
+    await (hold ?? holdState)
+    return { value: { state } } as never
+  })
+  on('session.state', (_, e) => ({ status: e.status }))
   cwdNow = PERSONAL
   cwdBroken = false
   missing = new Set()
@@ -123,7 +136,7 @@ test('a failing tool call shows the worry line, on every surface', async ($, on)
 
   for (const surface of surfaces) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /worry worry worry/ }))?.text).toMatch(/worry worry worry/)
+    expect((await ui.find({ type: 'Text', text: /worry: Bash failed/ }))?.text).toMatch(/worry: Bash failed/)
     await ui.unmount()
   }
 })
@@ -153,7 +166,7 @@ test('turn.complete is happy, then idle once the decay has passed', async ($, on
 
   const idle = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await idle.find({ type: 'Text', text: /good good good/ })).toBeFalsy()
-  expect(await idle.find({ type: 'Text', text: /\|\s+\.\.\.\s+\|/ })).toBeTruthy()
+  expect(await idle.find({ type: 'Text', text: /done done done/ })).toBeTruthy()
   await idle.unmount()
 })
 
@@ -166,7 +179,7 @@ test('a stale decay does not clobber a newer mood', async ($, on) => {
   await clock.advance(4000)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await ui.find({ type: 'Text', text: /question\?/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /hmm hmm hmm/ })).toBeTruthy()
   await ui.unmount()
 })
 
@@ -235,7 +248,7 @@ test('a session.start mid-mood resets to idle at once', async ($, on) => {
 
   await $.session.start(SESSION)
 
-  // before any tool call
+  // before any tool call; and there was a turn, so he is not `ready` again
   expect(await moodMounted($, /\|\s+\.\.\.\s+\|/)).toBe(true)
 })
 
@@ -248,7 +261,7 @@ test('a session.start after turn.complete resets happy to idle', async ($, on) =
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /good good good/ })).toBeFalsy()
-  expect(await ui.find({ type: 'Text', text: /\|\s+\.\.\.\s+\|/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /done done done/ })).toBeTruthy()
   await ui.unmount()
 })
 
@@ -292,12 +305,12 @@ test('a subagent turn.complete moves nothing, and its tool calls still do', asyn
   await settle()
 
   // the subagent's turn.complete neither made Rocky happy nor made the call late
-  expect(await moodMounted($, /worry worry worry/)).toBe(true)
+  expect(await moodMounted($, /worry: Bash failed/)).toBe(true)
   expect(await moodMounted($, /good good good/)).toBe(false)
 
   await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
   await settle()
-  expect(await moodMounted($, /worry worry worry/)).toBe(true)
+  expect(await moodMounted($, /worry: Bash failed/)).toBe(true)
 })
 
 test('a subagent turn.complete followed by a tool call shows run run: ls', async ($, on) => {
@@ -306,21 +319,22 @@ test('a subagent turn.complete followed by a tool call shows run run: ls', async
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.turn.complete({ turnId: 'sub', agentId: 'a1', ...(COMPLETE as object) } as never)
   // the subagent's completion changed nothing
-  expect(await moodMounted($, /question\?/)).toBe(true)
+  expect(await moodMounted($, /hmm hmm hmm/)).toBe(true)
   await $.tool.call({ tool: 'Bash', command: 'ls' })
 
   expect(await moodMounted($, /run run: ls/)).toBe(true)
 })
 
-test('thinking and working decay to idle, and each write pushes the decay out', async ($, on) => {
+test('thinking and working decay to an idle body, and each write pushes the decay out', async ($, on) => {
   const clock = engine(on)
   await $.session.start(SESSION)
   await $.turn.start({ text: 'go', turnId: 't1' })
-  expect(await moodMounted($, /question\?/)).toBe(true)
+  expect(await moodMounted($, /hmm hmm hmm/)).toBe(true)
   await clock.advance(100000)
-  expect(await moodMounted($, /question\?/)).toBe(true) // a long silent turn is still thinking
+  expect(await moodMounted($, /hmm hmm hmm/)).toBe(true) // a long silent turn is still thinking
   await clock.advance(21000)
-  expect(await moodMounted($, /\|\s+\.\.\.\s+\|/)).toBe(true)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm') // the words stay while the turn runs
+  expect(await isCalm($)).toBe(true)
 
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await clock.advance(15000)
@@ -330,7 +344,8 @@ test('thinking and working decay to idle, and each write pushes the decay out', 
   await clock.advance(10000)
   expect(await moodMounted($, /run run: ls/)).toBe(true)
   await clock.advance(11000)
-  expect(await moodMounted($, /\|\s+\.\.\.\s+\|/)).toBe(true)
+  expect(await bubbleSays($)).toBe('run run: ls')
+  expect(await isCalm($)).toBe(true)
 })
 
 test('a turn.complete that fails leaves thinking to expire', async ($, on) => {
@@ -352,10 +367,10 @@ test('a turn.complete that fails leaves thinking to expire', async ($, on) => {
     failed = true
   }
   expect(failed).toBe(true)
-  expect(await moodMounted($, /question\?/)).toBe(true)
+  expect(await moodMounted($, /hmm hmm hmm/)).toBe(true)
   await clock.advance(121000)
 
-  expect(await moodMounted($, /\|\s+\.\.\.\s+\|/)).toBe(true)
+  expect(await isCalm($)).toBe(true)
 })
 
 test('an expired mood draws idle with no write, the stored mood unchanged', async ($, on) => {
@@ -374,7 +389,7 @@ test('an expired mood draws idle with no write, the stored mood unchanged', asyn
 
   await clock.advance(21000)
 
-  expect(await moodMounted($, /\|\s+\.\.\.\s+\|/)).toBe(true)
+  expect(await isCalm($)).toBe(true)
   expect(moodWrites()).toBe(before)
   // the last mood written is still working: nothing wrote idle
   expect(writes.length).toBeGreaterThan(0)
@@ -483,14 +498,14 @@ test('every mood and frame draws the same height, exactly 20 columns wide', asyn
     }
   }
 
-  await sample('idle', /\|\s+\.\.\.\s+\|/)
+  await sample('idle', /ready ready/)
   await $.turn.start({ text: 'go', turnId: 't1' })
-  await sample('thinking', /question\?/)
+  await sample('thinking', /hmm hmm hmm/)
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await sample('working', /run run: ls/)
   await $.tool.call({ tool: 'Bash', command: 'bad' })
   // 20 columns clip the bubble's text: the line is read by its start
-  await sample('worry', /worry worry/)
+  await sample('worry', /worry: Bash/)
   await $.turn.complete({ turnId: 't1', ...(COMPLETE as object) } as never)
   // happy decays after 4s: sampling it takes 6 ticks of 450ms, inside that
   await sample('happy', /good good good/)
@@ -609,7 +624,7 @@ test('a worry that has run out does not block working', async ($, on) => {
   await $.session.start(SESSION)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.tool.call({ tool: 'Bash', command: 'false' })
-  expect(await moodMounted($, /worry worry worry/)).toBe(true)
+  expect(await moodMounted($, /worry: Bash failed/)).toBe(true)
 
   await clock.advance(21000)
   await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -697,7 +712,7 @@ test("the terminal draws the picture from a file, keyed rocky, with the mood's f
   const idle = await mountTerminal($)
   const image = await idle.find({ type: 'Image', key: 'rocky' })
   // 24 x 10 cells, the picture's 240 x 210 at about 2:1 cells
-  expect(image?.props).toMatchObject({ key: 'rocky', columns: 24, rows: 10, alt: '...' })
+  expect(image?.props).toMatchObject({ key: 'rocky', columns: 24, rows: 10, alt: 'ready ready' })
   const source = image?.props.source as { file: string; format: string }
   expect(source.format).toBe('png')
   expect(source.file.startsWith('/')).toBe(true) // absolute: the plugin's root
@@ -902,7 +917,7 @@ test('a corrupt mood or a negative frame counter still names a real frame file',
   on('state.get', (_, e) => {
     const key = (e as { key?: unknown }).key
     if (key === 'mood') {
-      return { value: { version: 1, value: { shape: 'mood-7', value: { mood: 'zombie', detail: '', seq: 1, gen: 0, until: 1e12, friendStarts: [], says: false } } } } as never
+      return { value: { version: 1, value: { shape: 'mood-8', value: { mood: 'zombie', detail: '', gen: 0, until: 1e12, friendStarts: [], waiting: false, rest: '', says: false } } } } as never
     }
     if (key === 'frame') {
       return { value: { version: 1, value: { shape: 'frame-2', value: { n: -7, now: 0 } } } } as never
@@ -1687,11 +1702,17 @@ test('a tool call and a turn start racing to reopen a parked pane open it exactl
 
 // ---- what the bubble says about the work ----
 
-const bubbleSays = async ($: Engine) => {
-  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 60 }, surface: 'desktop' })
-  const rows = (await ui.findAll({ type: 'Text' })).map(r => r.text as string)
+const bubbleRow = async ($: Engine, bodyColumns = 60) => {
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns }, surface: 'desktop' })
+  const rows = await ui.findAll({ type: 'Text' })
   await ui.unmount()
-  return (rows[1] ?? '').replace(/^\s*\|\s*/, '').replace(/\s*\|\s*$/, '')
+  return rows[1]
+}
+// An idle Rocky's words are dim.
+const isCalm = async ($: Engine) => (await bubbleRow($))?.props.dimColor === true
+const bubbleSays = async ($: Engine, bodyColumns = 60) => {
+  const row = (await bubbleRow($, bodyColumns))?.text as string | undefined
+  return (row ?? '').replace(/^\s*\|\s*/, '').replace(/\s*\|\s*$/, '')
 }
 
 // The bubble while the call is still running (a finished test run or commit
@@ -1784,8 +1805,8 @@ const CASES: [string, string, Record<string, unknown>, string][] = [
   ['Bash leading whitespace', 'Bash', { command: '   ls' }, 'run run: ls'],
   ['WebFetch', 'WebFetch', { url: 'https://example.com/secret?token=1', prompt: 'p' }, 'look look: web'],
   ['WebSearch', 'WebSearch', { query: 'q', mode: 'standard' }, 'look look: web'],
-  ['Agent', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'code-reviewer' }, 'friend friend: code-reviewer'],
-  ['Task', 'Task', { subagent_type: 'planner' }, 'friend friend: planner'],
+  ['Agent', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'code-reviewer' }, 'friend: code-reviewer'],
+  ['Task', 'Task', { subagent_type: 'planner' }, 'friend: planner'],
   ['Agent without a type', 'Agent', { description: 'd', prompt: 'p' }, 'friend friend'],
   ['an MCP tool', 'mcp__neon__run_sql', { sql: 'select 1' }, 'tool tool: neon'],
   ['an MCP server with a hyphen', 'mcp__my-server__x', {}, 'tool tool: my-server'],
@@ -1827,7 +1848,7 @@ const CASES: [string, string, Record<string, unknown>, string][] = [
   ['a path with a control character in its name', 'Read', { file_path: `${SRC}/a\u0001\u0002b.ts` }, 'read read: ab.ts'],
   ['a path with a C1 control in its name', 'Read', { file_path: `${SRC}/a\u009bb.ts` }, 'read read: ab.ts'],
   ['a long basename is capped', 'Read', { file_path: `${SRC}/${SPACED}.ts` }, `read read: ${'ab.cd.'.repeat(10).slice(0, 23)}…`],
-  ['a subagent type with an escape', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'x\u001b[1my' }, 'friend friend: xy'],
+  ['a subagent type with an escape', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'x\u001b[1my' }, 'friend: xy'],
   ['whitespace in a name collapses', 'Read', { file_path: `${SRC}/a  \t b.ts` }, 'read read: a b.ts'],
   ['a non-breaking space becomes a space', 'Read', { file_path: `${SRC}/a  b.ts` }, 'read read: a b.ts'],
   ['letters of other scripts are kept', 'Read', { file_path: `${SRC}/über-日本.ts` }, 'read read: über-日本.ts'],
@@ -1887,7 +1908,7 @@ test('the bubble line is cleaned again when drawn, whatever was stored', async (
   on('state.get', (_, e) => {
     const key = (e as { key?: unknown }).key
     if (key === 'mood') {
-      return { value: { version: 1, value: { shape: 'mood-7', value: { mood: 'working', detail: 'run run: a\u001b[31mb', seq: 1, gen: 0, until: 1e12, friendStarts: [], says: false } } } } as never
+      return { value: { version: 1, value: { shape: 'mood-8', value: { mood: 'working', detail: 'run run: a\u001b[31mb', gen: 0, until: 1e12, friendStarts: [], waiting: false, rest: '', says: false } } } } as never
     }
     if (key === 'frame') return { value: { version: 1, value: { shape: 'frame-2', value: { n: 0, now: 0 } } } } as never
     return { value: { version: 1, value: { shape: 'fallback-1', value: 'image' } } } as never
@@ -1919,21 +1940,21 @@ const ended = async (
 const FAILED = { result: {}, isError: true }
 
 const FAILURES: [string, string, string, string][] = [
-  ['pytest counts "N failed"', 'pytest -q', 'FAILED t.py::a\n3 failed, 2 passed in 1.2s', 'worry worry: 3 tests fail'],
-  ['uv run pytest counts the same way', 'uv run pytest', '1 failed in 0.1s', 'worry worry: 1 test fails'],
-  ['bats counts "not ok" lines', 'bats tests/', 'ok 1 a\nnot ok 2 b\nnot ok 3 c\nok 4 d', 'worry worry: 2 tests fail'],
-  ['claude plugin test counts " N fail"', 'claude plugin test mods/x', ' 54 pass\n 2 fail\nRan 56 tests', 'worry worry: 2 tests fail'],
-  ['go test counts "--- FAIL" lines', 'go test ./...', '--- FAIL: TestA (0.00s)\n--- FAIL: TestB (0.00s)\nFAIL', 'worry worry: 2 tests fail'],
-  ['cargo test counts the failed in its result line', 'cargo test', 'test result: FAILED. 3 passed; 2 failed; 0 ignored', 'worry worry: 2 tests fail'],
-  ['npm test counts "N failed"', 'npm test', 'Tests: 4 failed, 10 passed', 'worry worry: 4 tests fail'],
-  ['pytest does not take "N failures" for its count', 'pytest', 'there were 2 failures noted', 'worry worry: tests fail'],
-  ['bats counts only lines that start with "not ok"', 'bats t', 'ok 1 a # not ok here\nnot ok 2 b', 'worry worry: 1 test fails'],
-  ['a count at the cap is shown as it is', 'pytest', '9999 failed', 'worry worry: 9999 tests fail'],
-  ['a count just above the cap shows a plus', 'pytest', '10000 failed', 'worry worry: 9999+ tests fail'],
-  ['a count far above the cap shows a plus', 'pytest', '123456 failed', 'worry worry: 9999+ tests fail'],
-  ['no count in the output', 'pytest', 'boom', 'worry worry: tests fail'],
-  ['a zero count is no count', 'pytest', '0 failed', 'worry worry: tests fail'],
-  ['no text at all', 'pytest', '', 'worry worry: tests fail'],
+  ['pytest counts "N failed"', 'pytest -q', 'FAILED t.py::a\n3 failed, 2 passed in 1.2s', 'worry: 3 tests fail'],
+  ['uv run pytest counts the same way', 'uv run pytest', '1 failed in 0.1s', 'worry: 1 test fails'],
+  ['bats counts "not ok" lines', 'bats tests/', 'ok 1 a\nnot ok 2 b\nnot ok 3 c\nok 4 d', 'worry: 2 tests fail'],
+  ['claude plugin test counts " N fail"', 'claude plugin test mods/x', ' 54 pass\n 2 fail\nRan 56 tests', 'worry: 2 tests fail'],
+  ['go test counts "--- FAIL" lines', 'go test ./...', '--- FAIL: TestA (0.00s)\n--- FAIL: TestB (0.00s)\nFAIL', 'worry: 2 tests fail'],
+  ['cargo test counts the failed in its result line', 'cargo test', 'test result: FAILED. 3 passed; 2 failed; 0 ignored', 'worry: 2 tests fail'],
+  ['npm test counts "N failed"', 'npm test', 'Tests: 4 failed, 10 passed', 'worry: 4 tests fail'],
+  ['pytest does not take "N failures" for its count', 'pytest', 'there were 2 failures noted', 'worry: tests fail'],
+  ['bats counts only lines that start with "not ok"', 'bats t', 'ok 1 a # not ok here\nnot ok 2 b', 'worry: 1 test fails'],
+  ['a count at the cap is shown as it is', 'pytest', '9999 failed', 'worry: 9999 fail'],
+  ['a count just above the cap shows a plus', 'pytest', '10000 failed', 'worry: 9999+ fail'],
+  ['a count far above the cap shows a plus', 'pytest', '123456 failed', 'worry: 9999+ fail'],
+  ['no count in the output', 'pytest', 'boom', 'worry: tests fail'],
+  ['a zero count is no count', 'pytest', '0 failed', 'worry: tests fail'],
+  ['no text at all', 'pytest', '', 'worry: tests fail'],
 ]
 
 for (const [name, command, text, line] of FAILURES) {
@@ -1948,26 +1969,26 @@ test('only a number is ever taken from a failing run, never its other text', asy
     ...FAILED,
     text: 'FAILED secret_test.py::test_sk-abcdef1234 AssertionError: token=ghp_zzz\n3 failed in 2s',
   })
-  expect(said).toBe('worry worry: 3 tests fail')
+  expect(said).toBe('worry: 3 tests fail')
   expect(said).not.toMatch(/secret|sk-|token|ghp_|Assertion|abcdef/i)
 })
 
 test('a denied test run is a failing one', async ($, on) => {
   const { said } = await ended($, on, 'pytest', { deny: 'no' })
-  expect(said).toBe('worry worry: tests fail')
+  expect(said).toBe('worry: tests fail')
 })
 
 test('a test run that succeeds is good', async ($, on) => {
   const { said } = await ended($, on, 'pytest -q', { result: {}, text: '5 passed' })
-  expect(said).toBe('good good good: tests pass')
+  expect(said).toBe('good: tests pass')
 })
 
 test('a successful test run is shown for the happy time (4 s), then idle', async ($, on) => {
   const { clock } = await ended($, on, 'pytest -q', { result: {}, text: '5 passed' })
   await clock.advance(3000)
-  expect(await bubbleSays($)).toBe('good good good: tests pass')
+  expect(await bubbleSays($)).toBe('good: tests pass')
   await clock.advance(2000)
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('hmm hmm hmm') // the call is over, the turn is not
 })
 
 test('a successful commit is good', async ($, on) => {
@@ -1977,7 +1998,7 @@ test('a successful commit is good', async ($, on) => {
 
 test('a failed commit is an ordinary failure', async ($, on) => {
   const { said } = await ended($, on, GIT('commit', '-m', 'x'), { ...FAILED, text: 'nothing to commit' })
-  expect(said).toBe('worry worry worry')
+  expect(said).toBe('worry: Bash failed')
 })
 
 test('a successful push is good', async ($, on) => {
@@ -1987,7 +2008,7 @@ test('a successful push is good', async ($, on) => {
 
 test('a failed push is an ordinary failure', async ($, on) => {
   const { said } = await ended($, on, GIT('push'), { ...FAILED, text: 'rejected' })
-  expect(said).toBe('worry worry worry')
+  expect(said).toBe('worry: Bash failed')
 })
 
 test('a merged pull request is amazing, and shown for 8 s', async ($, on) => {
@@ -1996,7 +2017,7 @@ test('a merged pull request is amazing, and shown for 8 s', async ($, on) => {
   await clock.advance(6000)
   expect(await bubbleSays($)).toBe('amaze amaze: merged') // past the ordinary 4 s
   await clock.advance(3000)
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
 })
 
 test('only the literal words gh pr merge count', async ($, on) => {
@@ -2054,17 +2075,6 @@ for (const answer of [
   })
 }
 
-test('an ask nobody here answers as a person does not change the mood', async ($, on) => {
-  engine(on)
-  on('tool.check', () => ({ decision: 'ask', reason: 'sure?' }) as never)
-  await $.session.start(SESSION)
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
-  await settle()
-
-  expect(await moodMounted($, /question\? you decide/)).toBe(false)
-})
-
 // ---- a long output cannot slow a hook down ----
 
 const BIG = 200000
@@ -2101,77 +2111,921 @@ test('only the last 20,000 characters are read', () => {
 
 // ---- a person's question ----
 
-const personAsks = (on: On) => {
-  on('tool.check', () => ({ decision: 'ask', reason: 'sure?' }) as never)
-}
-const check = ($: Engine, approver: string, tool = 'Bash') =>
-  $.tool.check({ tool, input: { command: 'ls' }, approver } as never)
+const WAITING = 'need you, question?'
+const HOUR = 60 * 60 * 1000
 
-test('a person being asked makes Rocky wonder, for a minute', async ($, on) => {
-  const clock = engine(on)
-  personAsks(on)
-  await $.session.start(SESSION)
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  await check($, 'person')
+// What the engine says the session is doing: the record, and the event of a change.
+const says = async ($: Engine, status: 'busy' | 'waiting' | 'idle', waitingFor?: SessionState['waitingFor']) => {
+  stateNow = waitingFor === undefined ? { status } : { status, waitingFor }
+  await $.session.state(stateNow)
   await settle()
-  expect(await bubbleSays($)).toBe('question? you decide.')
+}
 
-  await clock.advance(50000)
-  expect(await bubbleSays($)).toBe('question? you decide.')
-  await clock.advance(12000)
-  expect(await bubbleSays($)).toBe('...')
+// Calls that stay open until the test ends them.
+const dialogs = async ($: Engine, on: On, turn = true) => {
+  const open = new Map<string, (r: unknown) => void>()
+  const clock = moodWorld(on, ((_: unknown, e: { tool_use_id: string }) =>
+    new Promise(resolve => open.set(e.tool_use_id, resolve))) as never)
+  // the kit checks a call with no approver; `asked` raises the person's check itself
+  on('tool.check', (_, e) => ({ decision: e.approver === 'person' ? 'ask' : 'allow' }) as never)
+  on('session.measure', (_, e) => ({ changed: e.changed }) as never)
+  on('session.compact', () => ({ messages: [MSG] }) as never)
+  await $.session.start(SESSION)
+  if (turn) await $.turn.start({ text: 'go', turnId: 't1' })
+  const checked = (id: string, tool = 'Bash') =>
+    $.tool.check({ tool, input: {}, approver: 'person', tool_use_id: id } as never)
+  const starts = async (id: string, tool = 'Bash', agentId?: string) => {
+    const input = tool === 'Bash' ? { command: id } : {}
+    // one that is still open at the end of the test fails there
+    void $.tool.call({ tool, ...input, tool_use_id: id, ...(agentId ? { agentId } : {}) } as never).catch(() => {})
+    await settle()
+  }
+  return {
+    clock,
+    checked,
+    starts,
+    asked: async (id: string, tool = 'Bash') => {
+      await starts(id, tool)
+      await checked(id, tool)
+      await says($, 'waiting', tool === 'Bash' ? 'permission prompt' : 'input needed')
+    },
+    ends: async (id: string, r: unknown = { result: {} }) => {
+      open.get(id)?.(r)
+      await settle()
+    },
+  }
+}
+
+for (const waitingFor of ['permission prompt', 'input needed', 'goal proposal', 'sandbox request', 'worker request'] as const) {
+  test(`Rocky waits while the session waits (${waitingFor}), and no longer`, async ($, on) => {
+    await dialogs($, on)
+    await says($, 'waiting', waitingFor)
+    expect(await bubbleSays($)).toBe(WAITING)
+    await says($, 'busy')
+    expect(await bubbleSays($)).toBe('hmm hmm hmm')
+  })
+}
+
+test('a menu the person opened is no question', async ($, on) => {
+  await dialogs($, on)
+  await says($, 'waiting', 'permission prompt')
+  await says($, 'waiting', 'dialog open')
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
 })
 
-test('a question during a call is over when the call goes on', async ($, on) => {
-  let release: () => void = () => {}
-  const hold = new Promise<void>(resolve => {
-    release = resolve
-  })
-  engine(on, async () => {
-    await hold
-    return { result: {}, text: 'ok' }
-  })
-  // the dialog is the query below; the call itself is allowed once answered
-  on('tool.check', (_, e) => ({ decision: (e as { tool_use_id?: string }).tool_use_id ? 'allow' : 'ask' }) as never)
-  await $.session.start(SESSION)
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  const call = $.tool.call({ tool: 'Bash', command: 'ls' } as never)
-  await settle()
-  expect(await bubbleSays($)).toBe('run run: ls') // working
+test('a question has no time limit', async ($, on) => {
+  seeded(on, { mood: MOOD6({ waiting: true }), frame: FRAME_AT(100 * HOUR) })
+  engine(on)
+  expect(await bubbleSays($)).toBe(WAITING)
+})
 
-  await check($, 'person') // the permission dialog opens
-  await settle()
-  expect(await bubbleSays($)).toBe('question? you decide.')
-
-  release() // answered: the call runs and ends
-  await call
-  await settle()
+test('a check that asks a person is no question by itself: the session says when it waits', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls')
+  await d.checked('ls')
+  await d.clock.advance(830)
   expect(await bubbleSays($)).toBe('run run: ls')
 })
 
-for (const approver of ['host', 'nobody']) {
-  test(`an ask answered by ${approver} does not change the mood`, async ($, on) => {
-    engine(on)
-    personAsks(on)
-    await $.session.start(SESSION)
-    await $.turn.start({ text: 'go', turnId: 't1' })
-    await check($, approver)
+test('nothing covers a question', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+
+  await d.starts('pwd')
+  expect(await bubbleSays($)).toBe(WAITING)
+  await d.ends('pwd', FAILED)
+  expect(await bubbleSays($)).toBe(WAITING)
+  await spawn($)
+  await settle()
+  expect(await bubbleSays($)).toBe(WAITING)
+  await finish($, 'a1', 'Status: BLOCKED')
+  await settle()
+  expect(await bubbleSays($)).toBe(WAITING)
+  await measure($, 85)
+  expect(await bubbleSays($)).toBe(WAITING)
+  await compacted($)
+  expect(await bubbleSays($)).toBe(WAITING)
+  await setFace($, 'happy', 'fix good good')
+  await settle()
+  expect(await bubbleSays($)).toBe(WAITING)
+
+  await says($, 'busy')
+  expect(await bubbleSays($)).toBe('fix good good') // what came meanwhile, still in its time
+})
+
+for (const when of ['before', 'during']) {
+  test(`nothing the assistant wrote ${when} a question shows beside it`, async ($, on) => {
+    await dialogs($, on)
+    if (when === 'during') await says($, 'waiting', 'permission prompt')
+    await setFace($, 'happy', 'all safe, approve it now')
     await settle()
-    expect(await bubbleSays($)).toBe('question?') // thinking from the turn, not the question
+    if (when === 'before') {
+      expect(await bubbleSays($)).toBe('all safe, approve it now')
+      await says($, 'waiting', 'permission prompt')
+    }
+    for (const surface of surfaces) {
+      const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: 60 }, surface })
+      const shown = [...(await ui.findAll({ type: 'Text' })).map(t => t.text), (await ui.find({ type: 'Image' }))?.props.alt]
+      await ui.unmount()
+      expect(shown.join()).toContain(WAITING)
+      expect(shown.join()).not.toMatch(/safe|approve/)
+    }
   })
 }
 
-for (const decision of ['allow', 'deny']) {
-  test(`a person's ${decision} is not a question`, async ($, on) => {
-    engine(on)
-    on('tool.check', () => ({ decision, reason: 'x' }) as never)
-    await $.session.start(SESSION)
-    await $.turn.start({ text: 'go', turnId: 't1' })
-    await check($, 'person')
+test('answered after a long time, he goes on with the call', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.clock.advance(61_000)
+  await says($, 'busy')
+  expect(await bubbleSays($)).toBe('run run: ls')
+})
+
+test('a session that is idle after the question has nothing to go on with', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.clock.advance(61_000)
+  await says($, 'idle')
+  expect(await isCalm($)).toBe(true)
+})
+
+// ---- the question, where an event was not heard or could not be written ----
+
+test('in a work folder the state is not written; back home it is right again', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  cwdNow = `${W}/crosscheck`
+  await d.starts('away') // Rocky leaves
+  await says($, 'busy')
+  cwdNow = PERSONAL
+  expect(await bubbleSays($)).toBe(WAITING) // nothing was written over there
+  await $.command.run({ command: 'rocky', args: '' } as never)
+  await settle()
+  expect(await bubbleSays($)).not.toBe(WAITING)
+})
+
+for (const [how, back] of [
+  ['/rocky', ($: Engine) => $.command.run({ command: 'rocky', args: '' } as never)],
+  ['a turn', ($: Engine) => $.turn.start({ text: 'go', turnId: 't2' })],
+  ['a reload', ($: Engine) => $.session.start(SESSION)],
+] as [string, ($: Engine) => Promise<unknown>][]) {
+  test(`a question no event told of is seen when Rocky comes back (${how})`, async ($, on) => {
+    const d = await dialogs($, on)
+    cwdNow = `${W}/crosscheck`
+    await d.starts('away')
+    cwdNow = PERSONAL
+    stateNow = { status: 'waiting', waitingFor: 'permission prompt' }
+    await back($)
     await settle()
-    expect(await bubbleSays($)).toBe('question?')
+    expect(await bubbleSays($)).toBe(WAITING)
   })
 }
+
+test('an event that comes while the state is read is newer than the answer', async ($, on) => {
+  await dialogs($, on)
+  let answer: () => void = () => {}
+  holdState = new Promise(resolve => (answer = resolve))
+  stateNow = { status: 'waiting', waitingFor: 'permission prompt' }
+  await $.command.run({ command: 'rocky', args: '' } as never)
+  await says($, 'busy')
+  answer()
+  await settle()
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+test('a state that cannot be read stops nothing', async ($, on) => {
+  holdState = Promise.reject(new Error('no state'))
+  holdState.catch(() => {}) // the plugin's own read of it still fails
+  await dialogs($, on)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+// ---- a person's no ----
+
+const NOT_THAT = 'okay okay: not that'
+
+type Dialogs = Awaited<ReturnType<typeof dialogs>>
+
+for (const [id, tool] of [['ls', 'Bash'], ['pytest', 'Bash'], ['q', 'AskUserQuestion']] as const) {
+  test(`a person's no to ${tool} ${id} is no failure, and the turn it ends is no cheer`, async ($, on) => {
+    const d = await dialogs($, on)
+    await d.asked(id, tool)
+    await d.clock.advance(25_000)
+    await d.ends(id, FAILED)
+    await says($, 'busy')
+    expect(await bubbleSays($)).toBe(NOT_THAT)
+    await ends($)
+    await says($, 'idle')
+    expect(await bubbleSays($)).toBe(NOT_THAT)
+    await d.clock.advance(4500)
+    expect(await bubbleSays($)).toBe('stopped stopped')
+  })
+}
+
+test('a turn that went on after a no may cheer', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  await d.starts('pwd')
+  await d.ends('pwd')
+  await ends($)
+  expect(await bubbleSays($)).toBe('good good good')
+})
+
+for (const [what, play] of [
+  ['that was approved and then failed', async ($: Engine, d: Dialogs) => {
+    await d.asked('ls')
+    await says($, 'busy')
+    await d.ends('ls', FAILED)
+  }],
+  ['nobody was asked about, while another waits', async ($: Engine, d: Dialogs) => {
+    await d.starts('ls')
+    await d.asked('other')
+    await d.ends('ls', FAILED)
+    await says($, 'busy')
+  }],
+  ['that was asked about before the last prompt', async ($: Engine, d: Dialogs) => {
+    await d.checked('ls')
+    await $.turn.start({ text: 'more', turnId: 't2' })
+    await d.starts('ls')
+    await says($, 'waiting', 'permission prompt')
+    await d.ends('ls', FAILED)
+    await says($, 'busy')
+  }],
+  ['that was asked about before the last turn ended', async ($: Engine, d: Dialogs) => {
+    await d.checked('ls')
+    await ends($)
+    await d.starts('ls')
+    await says($, 'waiting', 'permission prompt')
+    await d.ends('ls', FAILED)
+    await says($, 'busy')
+  }],
+  ['whose id only a check of Rocky\'s own tool had', async ($: Engine, d: Dialogs) => {
+    await d.checked('ls', TOOL)
+    await d.starts('ls')
+    await says($, 'waiting', 'permission prompt')
+    await d.ends('ls', FAILED)
+    await says($, 'busy')
+  }],
+] as [string, ($: Engine, d: Dialogs) => Promise<void>][]) {
+  test(`a call ${what} is a failure`, async ($, on) => {
+    await play($, await dialogs($, on))
+    expect(await bubbleSays($)).toBe('worry: Bash failed')
+  })
+}
+
+// A no is the last word of the turn, whatever else was running.
+for (const [what, play] of [
+  ['a call that ran beside it succeeds', async (_: Engine, d: Dialogs) => d.ends('beside')],
+  ['a call that ran beside it fails', async (_: Engine, d: Dialogs) => d.ends('beside', FAILED)],
+  ['a finished agent reports', async ($: Engine) => {
+    await finish($, 'a1', 'Status: DONE')
+    await friendsDone()
+  }],
+  ['an agent that still runs makes a call', async (_: Engine, d: Dialogs) => {
+    await d.starts('pwd', 'Bash', 'a1')
+    await d.ends('pwd')
+  }],
+  ['an agent starts a turn', async ($: Engine) => {
+    await $.turn.start({ text: 'sub', turnId: 'sub', agentId: 'a1' } as never)
+  }],
+] as [string, ($: Engine, d: Dialogs) => Promise<void>][]) {
+  test(`after a no, ${what}: the line stays and nothing cheers`, async ($, on) => {
+    const d = await dialogs($, on)
+    await spawn($)
+    await d.starts('beside')
+    await d.asked('ls')
+    await d.ends('ls', FAILED)
+    await says($, 'busy')
+    await play($, d)
+    expect(await bubbleSays($)).toBe(NOT_THAT)
+    await ends($)
+    expect(await bubbleSays($)).toBe(NOT_THAT)
+    await d.clock.advance(4500)
+    expect(await bubbleSays($)).toMatch(what.includes('reports') ? /^stopped stopped$/ : /^friends: 1 working$/)
+    await d.ends('beside')
+  })
+}
+
+test('a no to an agent\'s call takes no cheer from the turn', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls', 'Bash', 'a1')
+  await d.checked('ls')
+  await says($, 'waiting', 'permission prompt')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  expect(await bubbleSays($)).toBe(NOT_THAT)
+  await ends($)
+  expect(await bubbleSays($)).toBe('good good good')
+})
+
+test('a no is over with the turn: agents that go on are seen again', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  await ends($)
+  await d.clock.advance(4500)
+  await d.starts('pwd', 'Bash', 'a1')
+  expect(await bubbleSays($)).toBe('run run: pwd')
+  await d.ends('pwd')
+})
+
+test('a prompt after a no starts afresh', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await ends($)
+  expect(await bubbleSays($)).toBe('good good good')
+})
+
+test('a turn that broke after a no is trouble', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  await ends($, 'error')
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+})
+
+test('a face the assistant set after a no runs out into stopped', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  await setFace($, 'happy', 'fix good good')
+  await settle()
+  await ends($)
+  expect(await bubbleSays($)).toBe('fix good good')
+  await d.clock.advance(7000)
+  expect(await bubbleSays($)).toBe('stopped stopped')
+})
+
+test('an agent\'s turn does not forget what the person was asked', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await $.turn.start({ text: 'sub', turnId: 'sub', agentId: 'a1' } as never)
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  expect(await bubbleSays($)).toBe(NOT_THAT)
+})
+
+// ---- what an answer starts again, and what it does not ----
+
+for (const [what, before, then] of [
+  ['a face the assistant set', ($: Engine) => setFace($, 'thinking', 'hmm odd odd'), 'hmm hmm hmm'],
+  ['a failure', async ($: Engine, d: Dialogs) => {
+    await d.starts('pwd')
+    await d.ends('pwd', FAILED)
+  }, 'hmm hmm hmm'],
+  ['an outcome', async ($: Engine, d: Dialogs) => {
+    await d.starts('pytest')
+    await d.ends('pytest')
+  }, 'hmm hmm hmm'],
+] as [string, ($: Engine, d: Dialogs) => Promise<unknown>, string][]) {
+  test(`${what} whose time passed under a question does not come back`, async ($, on) => {
+    const d = await dialogs($, on)
+    await before($, d)
+    await settle()
+    await says($, 'waiting', 'permission prompt')
+    await d.clock.advance(61_000)
+    await says($, 'busy')
+    expect(await bubbleSays($)).toBe(then)
+    expect(await isCalm($)).toBe(true)
+  })
+}
+
+test('a face the assistant set that has run out takes no cheer from the turn', async ($, on) => {
+  const d = await dialogs($, on)
+  await setFace($, 'happy', 'fix good good')
+  await d.clock.advance(7000)
+  await ends($)
+  expect(await bubbleSays($)).toBe('good good good')
+})
+
+// ---- a write of the question that was refused ----
+
+for (const waits of [true, false]) {
+  test(`a question whose ${waits ? 'start' : 'end'} could not be written is right at the next stamp`, async ($, on) => {
+    const d = await dialogs($, on)
+    if (!waits) await says($, 'waiting', 'permission prompt')
+    cwdBroken = true
+    await says($, waits ? 'waiting' : 'busy', waits ? 'permission prompt' : undefined)
+    cwdBroken = false
+    expect(await bubbleSays($)).toBe(waits ? 'hmm hmm hmm' : WAITING)
+    await d.clock.advance(830)
+    await settle()
+    expect(await bubbleSays($)).toBe(waits ? WAITING : 'hmm hmm hmm')
+  })
+}
+
+// ---- the words while the turn runs ----
+
+test('a long command keeps its words, on a calm body, until the turn ends', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('make')
+  await d.clock.advance(19_000)
+  expect(await isCalm($)).toBe(false)
+  await d.clock.advance(181_000)
+  expect(await bubbleSays($)).toBe('run run: make')
+  expect(await isCalm($)).toBe(true)
+  await ends($)
+  await d.clock.advance(4500)
+  expect(await bubbleSays($)).toBe('done done done')
+  await d.ends('make')
+})
+
+test('a long command that began under a worry has its words after it', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('pwd')
+  await d.ends('pwd', FAILED)
+  await d.starts('make')
+  expect(await bubbleSays($)).toBe('worry: Bash failed')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('run run: make')
+  await d.ends('make')
+})
+
+test('a face the assistant set runs out into the words of the call beneath', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('make')
+  await setFace($, 'thinking', 'hmm odd odd')
+  await d.clock.advance(61_000)
+  expect(await bubbleSays($)).toBe('run run: make')
+  await d.ends('make')
+})
+
+test('a call that failed leaves no words behind it', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('pwd')
+  await d.ends('pwd', FAILED)
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+test('a no keeps its words while the turn thinks on', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await d.asked('ls')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  await d.clock.advance(121_000)
+  expect(await bubbleSays($)).toBe(NOT_THAT)
+})
+
+test('the next turn does not begin with the words of the last', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls')
+  await d.ends('ls')
+  await ends($)
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await d.clock.advance(121_000)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+for (const status of ['busy', 'idle'] as const) {
+  test(`a session that starts over a turn of the last load, while it is ${status}`, async ($, on) => {
+    seeded(on, { mood: MOOD6({ rest: 'turn' }) })
+    engine(on)
+    stateNow = { status }
+    await $.session.start(SESSION)
+    await settle()
+    expect(await bubbleSays($)).toBe(status === 'busy' ? 'hmm hmm hmm' : '...')
+  })
+}
+
+test('a first prompt that overtakes the read of the state still counts as a turn', { timeoutMs: 20_000 }, async ($, on) => {
+  let answer: () => void = () => {}
+  holdState = new Promise(resolve => (answer = resolve))
+  const clock = engine(on)
+  await $.session.start(SESSION)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  answer()
+  await settle()
+  await clock.advance(121_000)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+test('a call that failed takes only its own words: one beside it still has its', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls')
+  await d.starts('make')
+  await d.ends('ls', FAILED)
+  expect(await bubbleSays($)).toBe('worry: Bash failed')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('run run: make')
+  await d.ends('make')
+})
+
+for (const [what, id, agentId, after] of [
+  ['a no to an agent', 'rm', 'a1', NOT_THAT],
+  ['a worry', 'ls', undefined, 'worry: Bash failed'],
+] as const) {
+  test(`a call that ends well after ${what} has the last word`, async ($, on) => {
+    const d = await dialogs($, on)
+    await d.starts('make')
+    await d.starts(id, 'Bash', agentId)
+    if (agentId) {
+      await d.checked(id)
+      await says($, 'waiting', 'permission prompt')
+    }
+    await d.ends(id, FAILED)
+    await says($, 'busy')
+    expect(await bubbleSays($)).toBe(after)
+    await d.ends('make')
+    expect(await bubbleSays($)).toBe('run run: make')
+    await d.clock.advance(21_000)
+    expect(await bubbleSays($)).toBe('run run: make')
+  })
+}
+
+test('a call that ends well takes no words from one that still runs', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls')
+  await d.starts('pwd')
+  await d.starts('make')
+  await d.ends('pwd', FAILED)
+  await d.ends('ls')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('run run: make')
+  await d.ends('make')
+})
+
+test('a call approved after a no beside it stays unseen until the turn ends', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls')
+  await d.starts('pwd')
+  await d.checked('ls')
+  await d.checked('pwd')
+  await says($, 'waiting', 'permission prompt')
+  await d.ends('ls', FAILED)
+  await says($, 'busy')
+  expect(await bubbleSays($)).toBe(NOT_THAT)
+  await d.ends('pwd')
+  expect(await bubbleSays($)).toBe(NOT_THAT)
+})
+
+// ---- a turn whose end could not be written ----
+
+// The session is idle; what it is doing is read, but answered only later.
+const idleUnanswered = async ($: Engine) => {
+  let answer: () => void = () => {}
+  holdState = new Promise(resolve => (answer = resolve))
+  await says($, 'idle')
+  holdState = undefined // for this one read
+  return answer
+}
+
+// The turn ends, but the guard's read before the last write fails.
+const endsUnwritten = async ($: Engine) => {
+  holdCwdNth = 3 // turn.complete asks at its start, at the boundary, and before that write
+  const done = ends($)
+  await settle()
+  cwdBroken = true
+  releaseCwd()
+  await done
+  cwdBroken = false
+}
+
+test('a turn that ended while he was in a work folder leaves no words', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('make')
+  await d.ends('make')
+  cwdNow = `${W}/crosscheck`
+  await ends($)
+  await says($, 'idle')
+  cwdNow = PERSONAL
+  await $.command.run({ command: 'rocky', args: '' } as never)
+  await settle()
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('...')
+})
+
+test('a turn whose end was not written leaves no words once the session is idle', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('make')
+  await d.ends('make')
+  await endsUnwritten($)
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('run run: make') // nobody has said that it is over
+  await says($, 'idle')
+  expect(await bubbleSays($)).toBe('...')
+})
+
+test('nor when the session was idle before the turn was heard to end', async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('make')
+  await d.ends('make')
+  const answer = await idleUnanswered($)
+  await endsUnwritten($) // the boundary passes while the state is read
+  answer()
+  await settle()
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('...')
+})
+
+for (const [reason, words] of [['answer', 'done done done'], ['aborted', 'stopped stopped']] as const) {
+  for (const order of ['before', 'while', 'after'] as const) {
+    test(`an idle session told of ${order} the turn's end (${reason}) leaves ${words}`, async ($, on) => {
+      const d = await dialogs($, on)
+      await d.starts('make')
+      await d.ends('make')
+      if (order === 'before') await says($, 'idle')
+      const answer = order === 'while' ? await idleUnanswered($) : () => {}
+      await ends($, reason)
+      if (order === 'after') await says($, 'idle')
+      answer()
+      await settle()
+      await d.clock.advance(4500)
+      expect(await bubbleSays($)).toBe(words)
+      await d.clock.advance(21_000)
+      expect(await bubbleSays($)).toBe(words)
+    })
+  }
+}
+
+for (const [what, overtakes] of [
+  ['a prompt', ($: Engine) => $.turn.start({ text: 'more', turnId: 't2' })],
+  ['a newer event', ($: Engine) => says($, 'busy')],
+] as [string, ($: Engine) => Promise<unknown>][]) {
+  test(`${what} that overtakes an idle answer keeps the turn's words`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on)
+    const answer = await idleUnanswered($)
+    await overtakes($)
+    answer()
+    await settle()
+    await d.clock.advance(121_000)
+    expect(await bubbleSays($)).toBe('hmm hmm hmm')
+  })
+}
+
+// ---- every fixed line in the narrow pane ----
+// With fullscreen rendering the side pane is 24 columns wide: 20 for the words.
+
+const failsWith = (command: string, text?: string) => async (_: Engine, d: Dialogs) => {
+  await d.starts(command)
+  await d.ends(command, { ...FAILED, text })
+}
+const succeeds = (command: string) => async (_: Engine, d: Dialogs) => {
+  await d.starts(command)
+  await d.ends(command)
+}
+const callFails = (tool: string) => async (_: Engine, d: Dialogs) => {
+  await d.starts('x', tool)
+  await d.ends('x', FAILED)
+}
+const reports = (type: string, status: string) => async ($: Engine) => {
+  await spawn($, type)
+  await finish($, 'a1', `Status: ${status}`)
+  await friendsDone()
+}
+const calls = (tool: string) => async (_: Engine, d: Dialogs) => {
+  await d.starts('x', tool)
+}
+
+const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] = [
+  ['ready ready', async () => {}, false],
+  ['...', async ($, d) => {
+    await d.starts('ls', 'Bash', 'a7')
+    await d.clock.advance(21_000)
+  }, false],
+  ['hmm hmm hmm', async () => {}],
+  ['good good good', $ => ends($)],
+  ['done done done', async ($, d) => {
+    await ends($)
+    await d.clock.advance(4500)
+  }],
+  ['stopped stopped', $ => ends($, 'aborted')],
+  ['worry: turn failed', $ => ends($, 'error')],
+  ['need you, question?', $ => says($, 'waiting', 'input needed')],
+  ['okay okay: not that', async ($, d) => {
+    await d.asked('ls')
+    await d.ends('ls', FAILED)
+    await says($, 'busy')
+  }],
+  ['work work', $ => setFace($, 'working', '')],
+  ['worry worry worry', $ => setFace($, 'worry', '')],
+  ['worry: Bash failed', callFails('Bash')],
+  ['worry: WebFe… failed', callFails('WebFetch')],
+  ['worry: neon failed', callFails('mcp__neon__run_sql')],
+  ['worry: claud… failed', callFails('mcp__claude-artifacts__guide')],
+  ['worry: tests fail', failsWith('pytest')],
+  ['worry: 1 test fails', failsWith('pytest', '1 failed')],
+  ['worry: 99 tests fail', failsWith('pytest', '99 failed')],
+  ['worry: 100 fail', failsWith('pytest', '100 failed')],
+  ['worry: 9999+ fail', failsWith('pytest', '123456 failed')],
+  ['good: tests pass', succeeds('pytest')],
+  ['good good: commit', succeeds('git commit')],
+  ['good good good: push', succeeds('git push')],
+  ['amaze amaze: merged', succeeds('gh pr merge 1')],
+  ['good: friend done', reports('', 'DONE')],
+  ['hmm: friend concerns', reports('', 'DONE_WITH_CONCERNS')],
+  ['worry: friend stuck', reports('', 'BLOCKED')],
+  ['good: code-rev… done', reports('code-reviewer', 'DONE')],
+  ['hmm: code-… concerns', reports('code-reviewer', 'DONE_WITH_CONCERNS')],
+  ['worry: code-r… stuck', reports('code-reviewer', 'BLOCKED')],
+  ['friends: 99 working', async ($, d) => {
+    for (let i = 0; i < 99; i++) await spawn($)
+    await friendsDone()
+    await ends($, 'aborted')
+  }],
+  ['brain full: 100%', $ => measure($, 100)],
+  ['brain small now', $ => compacted($)],
+  ['run run', async (_, d) => d.starts('$X')],
+  ['git git', async (_, d) => d.starts('git')],
+  ['edit edit', calls('Edit')],
+  ['read read', calls('Read')],
+  ['search search', calls('Grep')],
+  ['look look: web', calls('WebFetch')],
+  ['friend friend', calls('Agent')],
+]
+
+for (const [line, play, turn] of FIXED) {
+  test(`the line "${line}" is whole in a pane of 24 columns`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on, turn ?? true)
+    await play($, d)
+    await settle()
+    expect(line.length).toBeLessThanOrEqual(20)
+    expect(await bubbleSays($, 24)).toBe(line)
+    for (const id of ['ls', 'x', '$X', 'git']) await d.ends(id)
+  })
+}
+
+// ---- the hooks only observe ----
+
+test('neither the check nor the state waits for Rocky\'s own work', async ($, on) => {
+  world(on)
+  let isStuck = false
+  on('clock.now', () => (isStuck ? new Promise(() => {}) : { value: 0 }) as never)
+  on('clock.every', () => new Promise(() => {}) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('command.register', () => ({ value: { command: 'rocky' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.check', () => ({ decision: 'ask', reason: 'sure?' }) as never)
+  await $.session.start(SESSION)
+  isStuck = true
+  const done: Record<string, unknown> = {}
+  void $.tool.check({ tool: 'Bash', input: {}, approver: 'person', tool_use_id: 'x' } as never).then(r => (done.check = r))
+  void $.session.state({ status: 'waiting', waitingFor: 'permission prompt' }).then(r => (done.state = r))
+  await settle()
+  expect(done).toEqual({ check: { decision: 'ask', reason: 'sure?' }, state: { status: 'waiting' } })
+})
+
+test('the built-in picture and the ASCII art of a waiting Rocky are the thinking ones', async ($, on) => {
+  const d = await dialogs($, on)
+  const art = async () => {
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const rows = (await ui.findAll({ type: 'Text' })).map(r => r.text as string)
+    await ui.unmount()
+    return rows.slice(3)
+  }
+  const thinking = await art()
+  await d.asked('ls')
+  expect(await art()).toEqual(thinking)
+  const ui = await mountTerminal($)
+  expect(((await ui.find({ type: 'Image', key: 'rocky' }))?.props.source as { file: string }).file).toMatch(/thinking-\d\d\.png$/)
+  blits = []
+  await d.clock.advance(83 * 3)
+  await ui.unmount()
+  expect(blits.length).toBeGreaterThan(0)
+  expect(new Set(blits.map(b => picture(b)?.mood))).toEqual(new Set(['thinking']))
+})
+
+test('rocky_mood cannot set waiting', async ($, on) => {
+  await dialogs($, on)
+  expect(await setFace($, 'waiting', 'you decide')).toHaveProperty('deny')
+  await settle()
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+// ---- what an idle Rocky says ----
+
+const ends = ($: Engine, reason = 'answer') =>
+  $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: reason === 'aborted', reason } as never)
+
+test('a finished turn stays done until the next prompt', async ($, on) => {
+  const d = await dialogs($, on)
+  await ends($)
+  expect(await bubbleSays($)).toBe('good good good')
+  await d.clock.advance(4500)
+  expect(await bubbleSays($)).toBe('done done done')
+  await d.clock.advance(HOUR / 60)
+  await measure($, 85) // a worry of its own, then done again
+  expect(await bubbleSays($)).toBe('brain full: 85%')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('done done done')
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await d.clock.advance(121_000)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+for (const held of [false, true]) {
+  test(`a tool call ends done${held ? ', also under a worry that holds the bubble' : ''}`, async ($, on) => {
+    const d = await dialogs($, on)
+    await ends($)
+    await d.clock.advance(4500)
+    if (held) await measure($, 85)
+    await d.starts('ls', 'Bash', 'a7')
+    expect(await bubbleSays($)).toBe(held ? 'brain full: 85%' : 'run run: ls')
+    await d.clock.advance(21_000)
+    expect(await bubbleSays($)).toBe('...')
+    await d.ends('ls')
+  })
+}
+
+test('an interrupted turn is stopped, at once and until the next prompt', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await d.starts('ls')
+  await ends($, 'aborted')
+  expect(await bubbleSays($)).toBe('stopped stopped')
+  await d.clock.advance(5000)
+  expect(await bubbleSays($)).toBe('stopped stopped')
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+  await d.clock.advance(121_000)
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+test('a tool call ends stopped too', async ($, on) => {
+  const d = await dialogs($, on)
+  await ends($, 'aborted')
+  await d.starts('ls', 'Bash', 'a7')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('...')
+})
+
+for (const reason of ['refusal', 'error']) {
+  test(`a turn that ended by ${reason} is trouble, then stopped`, async ($, on) => {
+    const d = await dialogs($, on)
+    await ends($, reason)
+    expect(await bubbleSays($)).toBe('worry: turn failed')
+    await d.clock.advance(19_000)
+    expect(await bubbleSays($)).toBe('worry: turn failed')
+    await d.clock.advance(2000)
+    expect(await bubbleSays($)).toBe('stopped stopped')
+  })
+}
+
+for (const reason of ['aborted', 'error']) {
+  test(`a face the assistant set holds through a turn that ended by ${reason}, and runs out into stopped`, async ($, on) => {
+    const d = await dialogs($, on)
+    await setFace($, 'worry', 'review blocks')
+    await settle()
+    await ends($, reason)
+    expect(await bubbleSays($)).toBe('review blocks')
+    await d.clock.advance(31_000)
+    expect(await bubbleSays($)).toBe('stopped stopped')
+  })
+}
+
+test('a face the assistant set at the end of a turn runs out into done', async ($, on) => {
+  const d = await dialogs($, on)
+  await setFace($, 'worry', 'review blocks')
+  await settle()
+  await ends($)
+  expect(await bubbleSays($)).toBe('review blocks')
+  await d.clock.advance(29_000)
+  expect(await bubbleSays($)).toBe('review blocks')
+  await d.clock.advance(2000)
+  expect(await bubbleSays($)).toBe('done done done')
+})
+
+test('before any turn he is ready', async ($, on) => {
+  await dialogs($, on, false)
+  expect(await bubbleSays($)).toBe('ready ready')
+})
+
+for (const [tool, said] of [
+  ['Read', 'worry: Read failed'],
+  ['mcp__neon__run_sql', 'worry: neon failed'],
+  ['x\u001b[31m'.repeat(40), `worry: ${'x'.repeat(5)}\u2026 failed`],
+  ['\u200b', 'worry worry worry'],
+] as const) {
+  test(`a failed call of ${JSON.stringify(tool).slice(0, 24)} says ${said}`, async ($, on) => {
+    engine(on, { result: {}, isError: true, text: '/etc/secret: no such file' })
+    await $.session.start(SESSION)
+    await $.tool.call({ tool, file_path: '/etc/secret' } as never)
+    await settle()
+    expect(await bubbleSays($)).toBe(said)
+  })
+}
+
+test('a mood stored by an older version still loads', async ($, on) => {
+  const { waiting, rest, ...old } = MOOD6({ mood: 'working', detail: 'x', until: 1e12 }).value
+  seeded(on, { mood: { shape: 'mood-7', value: old } })
+  engine(on)
+  expect(await bubbleSays($)).toBe('ready ready') // declined: he starts afresh
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  expect(await bubbleSays($)).toBe('hmm hmm hmm')
+})
+
+test('a corrupt question, rest or mood is drawn as idle', async ($, on) => {
+  seeded(on, { mood: MOOD6({ mood: 'waiting', until: 1e12, waiting: 'yes', rest: 7 }) })
+  engine(on)
+  expect(await bubbleSays($)).toBe('...')
+})
 
 for (const answer of [
   { decision: 'allow' as const, reason: 'fine' },
@@ -2183,19 +3037,17 @@ for (const answer of [
     on('tool.check', () => answer as never)
     await $.session.start(SESSION)
 
-    expect(await check($, 'person')).toEqual(answer)
+    expect(await $.tool.check({ tool: 'Bash', input: {}, approver: 'person', tool_use_id: 'x' } as never)).toEqual(answer)
   })
 }
 
-test('in a work session a person\'s question is not written', async ($, on) => {
+test('in a work session a question is not written', async ($, on) => {
   const w = watch(on)
-  personAsks(on)
   cwdNow = `${W}/crosscheck`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   const writes = w.seen.writes
 
-  await check($, 'person')
-  await settle()
+  await says($, 'waiting', 'permission prompt')
 
   expect(w.seen.writes).toBe(writes)
 })
@@ -2234,23 +3086,23 @@ const finish = ($: Engine, agentId: string, answer = 'done', reason = 'answer') 
 test('spawns count up and finishes count down, then Rocky is himself again', async ($, on) => {
   friendsWorld(on)
   await $.session.start(SESSION)
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 
   await spawn($)
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
   await spawn($, 'planner')
   await spawn($, 'Explore')
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 3 working')
+  expect(await bubbleSays($)).toBe('friends: 3 working')
 
   await finish($, 'a2')
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 2 working')
+  expect(await bubbleSays($)).toBe('friends: 2 working')
   await finish($, 'a1')
   await finish($, 'a3')
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 test('a background agent is counted the same way (its own turn.complete ends it)', async ($, on) => {
@@ -2258,14 +3110,14 @@ test('a background agent is counted the same way (its own turn.complete ends it)
   await $.session.start(SESSION)
   await spawn($, 'code-reviewer', true)
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
   // the Agent tool call returned at launch: a tool call does not end it
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.tool.call({ tool: 'Agent', description: 'd', prompt: 'p' } as never)
   await settle()
   expect(await bubbleSays($)).toBe('friend friend') // the call's own line shows over the count
   await clock.advance(21000)
-  expect(await bubbleSays($)).toBe('friends friends: 1 working') // and the agent is still counted
+  expect(await bubbleSays($)).toBe('friends: 1 working') // and the agent is still counted
   await finish($, 'a1')
   await settle()
   expect(await bubbleSays($)).not.toMatch(/friends/)
@@ -2277,7 +3129,7 @@ test('a refused spawn is not a friend', async ($, on) => {
   await $.session.start(SESSION)
   await spawn($)
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 test('an agent that was never seen is not an end', async ($, on) => {
@@ -2286,7 +3138,7 @@ test('an agent that was never seen is not an end', async ($, on) => {
   await spawn($)
   await finish($, 'nobody', 'Status: BLOCKED')
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
 })
 
 test('a new session starts with no friends', async ($, on) => {
@@ -2295,20 +3147,20 @@ test('a new session starts with no friends', async ($, on) => {
   await spawn($)
   await spawn($)
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 2 working')
+  expect(await bubbleSays($)).toBe('friends: 2 working')
   await $.session.start(SESSION)
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 const REPORTS: [string, string, string, number | undefined][] = [
-  ['Status: BLOCKED', 'Summary: x\n\nStatus: BLOCKED', 'worry worry: code-reviewer blocked', undefined],
-  ['NEEDS_CONTEXT like BLOCKED', 'Status: NEEDS_CONTEXT', 'worry worry: code-reviewer blocked', undefined],
-  ['DONE_WITH_CONCERNS', 'blah\nStatus: DONE_WITH_CONCERNS', 'hmm hmm: code-reviewer concerns', 10000],
-  ['DONE', 'blah\nStatus: DONE', 'good good: code-reviewer done', 4000],
-  ['the markdown form', 'x\n**Status:** DONE', 'good good: code-reviewer done', 4000],
-  ['the bold form', '**Status**: BLOCKED', 'worry worry: code-reviewer blocked', undefined],
-  ['the JSON form', '```json status\n{ "schema_version": "1.0", "status": "BLOCKED" }\n```', 'worry worry: code-reviewer blocked', undefined],
-  ['the JSON form with spaces', '{"status" : "DONE"}', 'good good: code-reviewer done', 4000],
+  ['Status: BLOCKED', 'Summary: x\n\nStatus: BLOCKED', 'worry: code-r… stuck', undefined],
+  ['NEEDS_CONTEXT like BLOCKED', 'Status: NEEDS_CONTEXT', 'worry: code-r… stuck', undefined],
+  ['DONE_WITH_CONCERNS', 'blah\nStatus: DONE_WITH_CONCERNS', 'hmm: code-… concerns', 10000],
+  ['DONE', 'blah\nStatus: DONE', 'good: code-rev… done', 4000],
+  ['the markdown form', 'x\n**Status:** DONE', 'good: code-rev… done', 4000],
+  ['the bold form', '**Status**: BLOCKED', 'worry: code-r… stuck', undefined],
+  ['the JSON form', '```json status\n{ "schema_version": "1.0", "status": "BLOCKED" }\n```', 'worry: code-r… stuck', undefined],
+  ['the JSON form with spaces', '{"status" : "DONE"}', 'good: code-rev… done', 4000],
 ]
 
 for (const [name, report, line, ttl] of REPORTS) {
@@ -2323,7 +3175,7 @@ for (const [name, report, line, ttl] of REPORTS) {
       await clock.advance(ttl - 1000)
       expect(await bubbleSays($)).toBe(line)
       await clock.advance(2000)
-      expect(await bubbleSays($)).toBe('...')
+      expect(await bubbleSays($)).toBe('ready ready')
     }
   })
 }
@@ -2335,9 +3187,9 @@ test('a blocked report is worry until it fades, then the remaining friends show'
   await spawn($, 'planner')
   await finish($, 'a1', 'Status: BLOCKED')
   await settle()
-  expect(await bubbleSays($)).toBe('worry worry: code-reviewer blocked')
+  expect(await bubbleSays($)).toBe('worry: code-r… stuck')
   await clock.advance(21000)
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
 })
 
 test('an agent that was aborted or errored has no status mood', async ($, on) => {
@@ -2346,7 +3198,7 @@ test('an agent that was aborted or errored has no status mood', async ($, on) =>
   await spawn($)
   await finish($, 'a1', 'Status: BLOCKED', 'aborted')
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 test('a report with no status is just the end of a friend', async ($, on) => {
@@ -2355,9 +3207,10 @@ test('a report with no status is just the end of a friend', async ($, on) => {
   await spawn($)
   await finish($, 'a1', 'All finished, nothing to report.')
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
+const cut = (name: string, room: number) => (name.length > room ? `${name.slice(0, room - 1)}…` : name)
 const TYPES: [string, string][] = [
   ['code-reviewer__rocky-narrate', 'code-reviewer'],
   ['frontend-writer__fix-1', 'frontend-writer'],
@@ -2381,7 +3234,7 @@ for (const [raw, shown] of TYPES) {
     await spawn($, raw)
     await finish($, 'a1', 'Status: DONE')
     await settle()
-    expect(await bubbleSays($)).toBe(`good good: ${shown} done`)
+    expect(await bubbleSays($)).toBe(`good: ${cut(shown, 9)} done`)
   })
 }
 
@@ -2416,7 +3269,7 @@ test('only the last 4,000 characters of a report are read', () => {
 test('only the status token comes out of a report, nothing else', () => {
   const secret = 'Status: BLOCKED token=ghp_secretsecretsecret'
   expect(agentStatus(`${secret}`)).toBe('BLOCKED')
-  expect(agentOutcome('code-reviewer', 'BLOCKED').detail).toBe('worry worry: code-reviewer blocked')
+  expect(agentOutcome('code-reviewer', 'BLOCKED').detail).toBe('worry: code-r… stuck')
 })
 
 const REPORT_BIG = 200000
@@ -2448,19 +3301,9 @@ test('a test outcome shows over the friends count until it fades', async ($, on)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.tool.call({ tool: 'Bash', command: 'pytest' } as never)
   await settle()
-  expect(await bubbleSays($)).toBe('worry worry: 3 tests fail')
+  expect(await bubbleSays($)).toBe('worry: 3 tests fail')
   await clock.advance(21000)
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
-})
-
-test('a person\'s question shows over the friends count', async ($, on) => {
-  friendsWorld(on)
-  on('tool.check', () => ({ decision: 'ask' }) as never)
-  await $.session.start(SESSION)
-  await spawn($)
-  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, approver: 'person' } as never)
-  await settle()
-  expect(await bubbleSays($)).toBe('question? you decide.')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
 })
 
 // ---- stale and corrupt state ----
@@ -2488,8 +3331,8 @@ const seeded = (on: On, seed: Record<string, unknown>) => {
 }
 
 const MOOD6 = (extra: Record<string, unknown>) => ({
-  shape: 'mood-7',
-  value: { mood: 'idle', detail: '', seq: 1, gen: 0, until: 0, friendStarts: [], says: false, ...extra },
+  shape: 'mood-8',
+  value: { mood: 'idle', detail: '', gen: 0, until: 0, friendStarts: [], waiting: false, rest: '', says: false, ...extra },
 })
 
 test('a count whose time has passed is not shown', async ($, on) => {
@@ -2501,7 +3344,7 @@ test('a count whose time has passed is not shown', async ($, on) => {
 test('a count within its time is shown, and never above 99', async ($, on) => {
   seeded(on, { mood: MOOD6({ friendStarts: Array.from({ length: 500 }, () => 1e12) }) })
   engine(on)
-  expect(await bubbleSays($)).toBe('friends friends: 99 working')
+  expect(await bubbleSays($)).toBe('friends: 99 working')
 })
 
 test('a corrupt count is not shown', async ($, on) => {
@@ -2516,7 +3359,7 @@ test('a lost completion is dropped when the next one is recorded', async ($, on)
   friendsWorld(on)
   await spawn($) // (no session.start: that would clear the set)
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working') // not 2
+  expect(await bubbleSays($)).toBe('friends: 1 working') // not 2
 })
 
 test('a lost completion still inside its time is counted', async ($, on) => {
@@ -2525,7 +3368,7 @@ test('a lost completion still inside its time is counted', async ($, on) => {
   friendsWorld(on)
   await spawn($)
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 2 working')
+  expect(await bubbleSays($)).toBe('friends: 2 working')
 })
 
 // ---- observe only, and the guard ----
@@ -2569,10 +3412,10 @@ const MIN = 60 * 1000
 const FRAME_AT = (now: number) => ({ shape: 'frame-2', value: { n: 0, now } })
 
 for (const [now, shown] of [
-  [10 * MIN, 'friends friends: 2 working'],
-  [29 * MIN, 'friends friends: 2 working'],
-  [31 * MIN, 'friends friends: 1 working'],
-  [49 * MIN, 'friends friends: 1 working'],
+  [10 * MIN, 'friends: 2 working'],
+  [29 * MIN, 'friends: 2 working'],
+  [31 * MIN, 'friends: 1 working'],
+  [49 * MIN, 'friends: 1 working'],
   [51 * MIN, '...'],
 ] as [number, string][]) {
   test(`two friends started at 0 and 20 minutes, drawn at ${now / MIN} minutes: ${shown}`, async ($, on) => {
@@ -2582,20 +3425,6 @@ for (const [now, shown] of [
   })
 }
 
-test('a finished agent does not replace a question that is showing', async ($, on) => {
-  friendsWorld(on)
-  on('tool.check', () => ({ decision: 'ask' }) as never)
-  await $.session.start(SESSION)
-  await spawn($)
-  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, approver: 'person' } as never)
-  await settle()
-  expect(await bubbleSays($)).toBe('question? you decide.')
-
-  await finish($, 'a1', 'Status: DONE')
-  await settle()
-  expect(await bubbleSays($)).toBe('question? you decide.')
-})
-
 test('a finished agent does not replace a failing test run that is showing', async ($, on) => {
   friendsWorld(on, { result: {}, isError: true, text: '3 failed' })
   await $.session.start(SESSION)
@@ -2604,11 +3433,11 @@ test('a finished agent does not replace a failing test run that is showing', asy
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.tool.call({ tool: 'Bash', command: 'pytest' } as never)
   await settle()
-  expect(await bubbleSays($)).toBe('worry worry: 3 tests fail')
+  expect(await bubbleSays($)).toBe('worry: 3 tests fail')
 
   await finish($, 'a1', 'Status: DONE')
   await settle()
-  expect(await bubbleSays($)).toBe('worry worry: 3 tests fail')
+  expect(await bubbleSays($)).toBe('worry: 3 tests fail')
 })
 
 test('a finished agent does not replace an outcome that is showing', async ($, on) => {
@@ -2618,11 +3447,11 @@ test('a finished agent does not replace an outcome that is showing', async ($, o
   await $.turn.start({ text: 'go', turnId: 't1' })
   await $.tool.call({ tool: 'Bash', command: 'pytest' } as never)
   await settle()
-  expect(await bubbleSays($)).toBe('good good good: tests pass')
+  expect(await bubbleSays($)).toBe('good: tests pass')
 
   await finish($, 'a1', 'Status: BLOCKED')
   await settle()
-  expect(await bubbleSays($)).toBe('good good good: tests pass')
+  expect(await bubbleSays($)).toBe('good: tests pass')
 })
 
 test('a finished agent does replace a tool\'s working line', async ($, on) => {
@@ -2642,7 +3471,7 @@ test('a finished agent does replace a tool\'s working line', async ($, on) => {
   expect(await bubbleSays($)).toBe('run run: ls')
   await finish($, 'a1', 'Status: BLOCKED')
   await settle()
-  expect(await bubbleSays($)).toBe('worry worry: code-reviewer blocked')
+  expect(await bubbleSays($)).toBe('worry: code-r… stuck')
   release()
   await call
 })
@@ -2660,7 +3489,7 @@ test('a tool\'s own line shows over the count, a thinking Rocky without one show
   await spawn($)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working') // thinking, no line of its own
+  expect(await bubbleSays($)).toBe('friends: 1 working') // thinking, no line of its own
   const call = $.tool.call({ tool: 'Bash', command: 'ls' } as never)
   await settle()
   expect(await bubbleSays($)).toBe('run run: ls') // working, with a line
@@ -2673,7 +3502,7 @@ test('a teammate is not a friend', async ($, on) => {
   await $.session.start(SESSION)
   await $.agent.spawn({ prompt: 'p', subagentType: 'teammate', description: 'd', isTeammate: true } as never)
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 test('a throwing hook beneath the spawn runs once, and the hook does not run it again', async ($, on) => {
@@ -2690,7 +3519,7 @@ test('a throwing hook beneath the spawn runs once, and the hook does not run it 
   await settle()
 
   expect(ran).toBe(1)
-  expect(await bubbleSays($)).toBe('...') // and nothing was counted
+  expect(await bubbleSays($)).toBe('ready ready') // and nothing was counted
 })
 
 test('an end seen before its start leaves no friend', async ($, on) => {
@@ -2699,7 +3528,7 @@ test('an end seen before its start leaves no friend', async ($, on) => {
   await finish($, 'a1', 'Status: DONE') // the end arrives first
   await spawn($) // then the start, for the same agent
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 test('an end seen first does not keep a later, different agent away', async ($, on) => {
@@ -2708,7 +3537,7 @@ test('an end seen first does not keep a later, different agent away', async ($, 
   await finish($, 'a9', 'Status: DONE')
   await spawn($) // a1
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
 })
 
 test('the note of an early end is forgotten after a minute', async ($, on) => {
@@ -2718,7 +3547,7 @@ test('the note of an early end is forgotten after a minute', async ($, on) => {
   await clock.advance(70 * 1000)
   await spawn($) // a1 again, long after
   await settle()
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
 })
 
 for (const [what, cwd, counted] of [
@@ -2735,11 +3564,11 @@ for (const [what, cwd, counted] of [
     await $.session.start(SESSION)
     await $.agent.spawn({ prompt: 'p', subagentType: 'code-reviewer', description: 'd', ...(cwd === undefined ? {} : { cwd }) } as never)
     await settle()
-    expect(await bubbleSays($)).toBe(counted ? 'friends friends: 1 working' : '...')
+    expect(await bubbleSays($)).toBe(counted ? 'friends: 1 working' : 'ready ready')
     // and its end gives no mood when it was not counted
     await finish($, 'a1', 'Status: BLOCKED')
     await settle()
-    expect(await bubbleSays($)).toBe(counted ? 'worry worry: code-reviewer blocked' : '...')
+    expect(await bubbleSays($)).toBe(counted ? 'worry: code-r… stuck' : 'ready ready')
   })
 }
 
@@ -2774,7 +3603,7 @@ test('a reset cannot land between a sync\'s two writes', async ($, on) => {
   await restart
   await settle()
 
-  expect(await bubbleSays($)).toBe('...') // no friend left over from before the reset
+  expect(await bubbleSays($)).toBe('ready ready') // no friend left over from before the reset
 })
 
 test('the guard is asked again before the second write of a sync', async ($, on) => {
@@ -2952,7 +3781,7 @@ test('the assistant sets a face, and the result never echoes the line', async ($
 for (const [mood, line, fallback] of [
   ['happy', 'ship good', 'good good good'],
   ['worry', 'worry: review blocks', 'worry worry worry'],
-  ['thinking', 'wait wait', 'question?'],
+  ['thinking', 'wait wait', 'hmm hmm hmm'],
   ['working', 'build build', 'work work'],
 ] as [string, string, string][]) {
   test(`the ${mood} face shows the line, or its own words when the line is dropped`, async ($, on) => {
@@ -2977,7 +3806,7 @@ for (const [mood, ttl] of [['happy', 6000], ['worry', 30000], ['thinking', 60000
     await clock.advance(ttl - 1500)
     expect(await bubbleSays($)).toBe('a face')
     await clock.advance(3000)
-    expect(await bubbleSays($)).toBe('...')
+    expect(await bubbleSays($)).toBe('ready ready')
   })
 }
 
@@ -2990,7 +3819,7 @@ test('the idle face is at once', async ($, on) => {
   await clock.advance(6000)
   await setFace($, 'idle', 'down down')
   await settle()
-  expect(await bubbleSays($)).toBe('...')
+  expect(await bubbleSays($)).toBe('ready ready')
 })
 
 const BAD_INPUT: [string, unknown, unknown][] = [
@@ -3178,7 +4007,7 @@ test('a test failure still shows over it (a real event)', async ($, on) => {
   await settle()
   await $.tool.call({ tool: 'Bash', command: 'pytest' } as never)
   await settle()
-  expect(await bubbleSays($)).toBe('worry worry: 2 tests fail')
+  expect(await bubbleSays($)).toBe('worry: 2 tests fail')
 })
 
 test('the rocky_mood call is not narrated as work', async ($, on) => {
@@ -3208,25 +4037,6 @@ for (const answer of [
   }
 }
 
-test('an ask about rocky_mood does not make Rocky wonder, though a person is asked', async ($, on) => {
-  moodWorld(on)
-  on('tool.check', () => ({ decision: 'ask' }) as never)
-  await $.session.start(SESSION)
-  await $.turn.start({ text: 'go', turnId: 't1' })
-  await $.tool.check({ tool: TOOL, input: { mood: 'happy', line: 'x' }, approver: 'person' } as never)
-  await settle()
-  expect(await bubbleSays($)).toBe('question?') // thinking from the turn, not the question
-})
-
-test('an ask about another tool still does', async ($, on) => {
-  moodWorld(on)
-  on('tool.check', () => ({ decision: 'ask' }) as never)
-  await $.session.start(SESSION)
-  await $.tool.check({ tool: 'Bash', input: { command: 'ls' }, approver: 'person' } as never)
-  await settle()
-  expect(await bubbleSays($)).toBe('question? you decide.')
-})
-
 // ---- the system prompt ----
 
 const compose = ($: Engine, tools: string[]) =>
@@ -3253,7 +4063,7 @@ test('a line reaches an open pane at once, and stays its six seconds', async ($,
   await $.session.start(SESSION)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const says = async (line: RegExp) => Boolean(await ui.find({ type: 'Text', text: line }))
-  expect(await says(/\|\s+\.\.\.\s+\|/)).toBe(true)
+  expect(await says(/ready ready/)).toBe(true)
 
   await setFace($, 'happy', 'build done done wait go')
   await settle()
@@ -3261,7 +4071,7 @@ test('a line reaches an open pane at once, and stays its six seconds', async ($,
   await clock.advance(5500)
   expect(await says(/\| build done done wait go \|/)).toBe(true)
   await clock.advance(1000)
-  expect(await says(/\|\s+\.\.\.\s+\|/)).toBe(true)
+  expect(await says(/ready ready/)).toBe(true)
   await ui.unmount()
 })
 
@@ -3311,7 +4121,7 @@ test('a refused call does not start a cooldown', async ($, on) => {
   expect(await bubbleSays($)).toBe('right away')
 })
 
-for (const [mood, own] of [['working', 'work work'], ['thinking', 'question?'], ['worry', 'worry worry worry'], ['happy', 'good good good']] as [string, string][]) {
+for (const [mood, own] of [['working', 'work work'], ['thinking', 'hmm hmm hmm'], ['worry', 'worry worry worry'], ['happy', 'good good good']] as [string, string][]) {
   test(`a ${mood} face with no line of its own is not covered by the friends count`, async ($, on) => {
     moodWorld(on)
     await $.session.start(SESSION)
@@ -3330,7 +4140,7 @@ test('the friends count comes back when the assistant\'s face has run out', asyn
   await settle()
   expect(await bubbleSays($)).toBe('work work')
   await clock.advance(21000)
-  expect(await bubbleSays($)).toBe('friends friends: 1 working')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
 })
 
 test('a missing line is an error and nothing is written', async ($, on) => {
@@ -3469,14 +4279,14 @@ test('context fill: a crossing of 80 fires, a steady 85 does not nag, 90 fires, 
   await measure($, 50)
   expect(await bubbleSays($)).not.toMatch(/brain/)
   await measure($, 80)
-  expect(await bubbleSays($)).toBe('brain full full: 80%')
+  expect(await bubbleSays($)).toBe('brain full: 80%')
   await measure($, 85) // steady above 80: nothing new
-  expect(await bubbleSays($)).toBe('brain full full: 80%')
+  expect(await bubbleSays($)).toBe('brain full: 80%')
   await measure($, 90)
-  expect(await bubbleSays($)).toBe('brain full full: 90%')
+  expect(await bubbleSays($)).toBe('brain full: 90%')
   await measure($, 50)
   await measure($, 82)
-  expect(await bubbleSays($)).toBe('brain full full: 82%')
+  expect(await bubbleSays($)).toBe('brain full: 82%')
 })
 
 test('context fill: a steady reading writes nothing after the first', async ($, on) => {
@@ -3484,17 +4294,17 @@ test('context fill: a steady reading writes nothing after the first', async ($, 
   await $.session.start(SESSION)
   await measure($, 85)
   const clock = await bubbleSays($)
-  expect(clock).toBe('brain full full: 85%')
+  expect(clock).toBe('brain full: 85%')
   await measure($, 86)
   await measure($, 89)
-  expect(await bubbleSays($)).toBe('brain full full: 85%')
+  expect(await bubbleSays($)).toBe('brain full: 85%')
 })
 
 test('context fill: the line lasts 20 s', async ($, on) => {
   const clock = sessionWorld(on)
   await $.session.start(SESSION)
   await measure($, 85)
-  expect(await bubbleSays($)).toBe('brain full full: 85%')
+  expect(await bubbleSays($)).toBe('brain full: 85%')
   await clock.advance(21000)
   await settle()
   expect(await bubbleSays($)).not.toMatch(/brain/)
@@ -3508,7 +4318,7 @@ test('context fill: only a whole number from 0 to 100 is shown', async ($, on) =
     expect(await bubbleSays($)).not.toMatch(/brain/)
   }
   await measure($, 100)
-  expect(await bubbleSays($)).toBe('brain full full: 100%')
+  expect(await bubbleSays($)).toBe('brain full: 100%')
 })
 
 test('context fill: the measure result is what next gave', async ($, on) => {
@@ -3523,7 +4333,7 @@ test('context fill: a new session forgets the last percent', async ($, on) => {
   await measure($, 85)
   await $.session.start(SESSION)
   await measure($, 85)
-  expect(await bubbleSays($)).toBe('brain full full: 85%')
+  expect(await bubbleSays($)).toBe('brain full: 85%')
 })
 
 test('context fill: a face the assistant set is not overwritten', async ($, on) => {
@@ -3596,7 +4406,7 @@ test('compaction: replaces the context worry, but not a face the assistant set',
   on('session.compact', () => ({ messages: [MSG] }) as never)
   await $.session.start(SESSION)
   await measure($, 85)
-  expect(await bubbleSays($)).toBe('brain full full: 85%')
+  expect(await bubbleSays($)).toBe('brain full: 85%')
   await compacted($)
   expect(await bubbleSays($)).toBe('brain small now')
   await settle()

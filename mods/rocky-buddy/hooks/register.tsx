@@ -3,13 +3,14 @@ import type {
   EngineInterface,
   PluginOptions,
   Register,
+  SessionState,
   StateDollar,
 } from 'claude-code'
 
-import type { Fallback, Frame, Friends, Mood, RockyMood } from '../types'
+import type { Fallback, Frame, Friends, Mood, OwnMood, RockyMood } from '../types'
 import { isLiveOn, isMotionReduced, livePicture, NOT_MOUNTED, pictureSize, pulseLive, renewLive, stopLive, TARGET, wantLive, withoutLive } from './live'
 import type { LiveDollar, PaneSide } from './live'
-import { agentOutcome, agentStatus, ASK, isPersonAsk, outcomeFor } from './outcome'
+import { agentOutcome, agentStatus, isPersonAsk, outcomeFor } from './outcome'
 import type { Kind } from './outcome'
 
 const { requestId: PANE, key: IMAGE_KEY } = TARGET
@@ -31,7 +32,7 @@ const HAPPY_MS = 4000
 // what it does depend on is the ticker, which stamps the clock into the frame.
 // A dead ticker is revived by the next turn, tool call or /rocky. Thinking is
 // long because a model turn can be silent for minutes.
-const TTL_MS: Record<Mood, number> = {
+const TTL_MS: Record<OwnMood, number> = {
   idle: 0,
   thinking: 120000,
   working: 20000,
@@ -48,7 +49,9 @@ const clampFrame = (x: number) => (Number.isFinite(x) ? ((Math.floor(x) % FRAMES
 const pictureFrame = (n: number, k: number) => clampFrame(n * WRITE_EVERY + k)
 
 const MOOD_NAMES: readonly string[] = ['idle', 'thinking', 'working', 'worry', 'happy']
-const isMood = (m: unknown): m is Mood => typeof m === 'string' && MOOD_NAMES.includes(m)
+const isMood = (m: unknown): m is OwnMood => typeof m === 'string' && MOOD_NAMES.includes(m)
+// The built-in pictures and the ASCII art have none of a waiting Rocky.
+const drawnAs = (mood: unknown) => (mood === 'waiting' ? 'thinking' : isMood(mood) ? mood : 'idle')
 
 // The frames are files in the plugin: the terminal reads them itself, so no
 // pixels cross `$`. Over ssh it cannot read them and draws a blank box with no
@@ -57,7 +60,7 @@ const isMood = (m: unknown): m is Mood => typeof m === 'string' && MOOD_NAMES.in
 // A mood that is not one of ours (a corrupt stored value) is drawn as idle, and
 // the index is clamped again here, so the path always names a file that exists.
 const framePath = (root: string, mood: unknown, i: number) =>
-  `${root}/assets/frames/${isMood(mood) ? mood : 'idle'}-${String(clampFrame(i)).padStart(2, '0')}.png`
+  `${root}/assets/frames/${drawnAs(mood)}-${String(clampFrame(i)).padStart(2, '0')}.png`
 
 // The words a refused blit uses for an Image drawn as its alt ("an Image drawing
 // its alt there"), or a file the terminal cannot read ("a file this terminal
@@ -74,8 +77,8 @@ const ALT_DENIES = 2 // in a row, before the pane gives up on pictures
 // stored, which outlives a reload.
 const moodAtom = atom(
   { plugin: 'rocky-buddy', key: 'mood' } as const,
-  { mood: 'idle', detail: '', seq: 0, gen: 0, until: 0, friendStarts: [], says: false } satisfies RockyMood,
-  { shape: 'mood-7' }, // 4: `detail` is the whole bubble line; 6: the running friends' start times; 7: `says`
+  { mood: 'idle', detail: '', gen: 0, until: 0, friendStarts: [], waiting: false, rest: 'ready', says: false } satisfies RockyMood,
+  { shape: 'mood-8' }, // 4: `detail` is the whole bubble line; 6: the running friends' start times; 7: `says`; 8: `waiting`, `rest`, no `seq`
 )
 // The subagents running (by agent id), so a completion can find its start and a
 // missing one can time out. See Friends in the types.
@@ -166,7 +169,7 @@ const pair = (arm: Arm, extra: Omit<Pose, 'left' | 'right'> = {}): Pose => ({
   ...extra,
 })
 
-const ART: Record<Mood, string[][]> = {
+const ART: Record<OwnMood, string[][]> = {
   // The hands sway: both draw one column in, then back out.
   idle: [0, 1, 0].map(dx => draw(pair(up(dx)))),
   thinking: [
@@ -191,20 +194,35 @@ const ART: Record<Mood, string[][]> = {
 
 const LINES: Record<Mood, string> = {
   idle: '...',
-  thinking: 'question?',
+  thinking: 'hmm hmm hmm',
   working: 'work work',
   worry: 'worry worry worry',
   happy: 'good good good',
+  waiting: 'need you, question?',
 }
+// With fullscreen rendering the side pane is 24 columns: this much of a line is
+// seen. A fixed line fits; a name in one is cut, never the words after it.
+const ROOM = 20
 
 const clip = (text: string, width: number) =>
   text.length <= width ? text : width > 2 ? `${text.slice(0, width - 2)}..` : text.slice(0, Math.max(0, width))
 
 // The line is what the tool call narrated, or the outcome's words (any mood but idle),
 // cleaned again here:
-// a stored value is not trusted).
-const lineFor = (m: RockyMood) => {
-  const said = m.mood !== 'idle' && typeof m.detail === 'string' ? clean(m.detail, MAX_LINE) : ''
+// a stored value is not trusted). An idle Rocky says how he came to rest, if he
+// knows; the dots are for every other rest. While the main turn runs he has not
+// come to rest, only his body has: his last words stay.
+const RESTS = new Map<unknown, string>([
+  ['ready', 'ready ready'],
+  ['done', 'done done done'],
+  ['stopped', 'stopped stopped'],
+])
+// The last line of a working or thinking Rocky in this turn, or '' (also after a
+// reload): then he says what a thinking one does.
+let lastWords = ''
+const lineFor = (m: Shown) => {
+  if (m.mood === 'idle') return m.rest === 'turn' ? lastWords || LINES.thinking : (RESTS.get(m.rest) ?? LINES.idle)
+  const said = typeof m.detail === 'string' ? clean(m.detail, MAX_LINE) : ''
   return said !== '' ? said : LINES[m.mood]
 }
 
@@ -221,12 +239,18 @@ const friendsAt = (stored: RockyMood, now: number) =>
     ? stored.friendStarts.filter(t => typeof t === 'number' && t + FRIEND_TTL_MS > now).length
     : 0
 
-// What the pane shows for a stored mood at clock `now`: an expired or unknown
+// A mood as drawn: his own, or `waiting` over it.
+type Shown = Omit<RockyMood, 'mood'> & { mood: Mood }
+
+// What the pane shows for a stored mood at clock `now`: while the session waits
+// for the person, that and nothing else (what happens meanwhile is stored beneath,
+// and shows after the answer if its time has not passed); an expired or unknown
 // mood is idle (nothing was written to make it so); and while subagents run the
 // bubble counts them over an idle Rocky, or over a working or thinking one that
 // has no live detail of its own. A line (a tool's narration, a test result, a
-// commit, a question, a failure, a finished agent) shows over the count.
-const shownMood = (stored: RockyMood, now: number): RockyMood => {
+// commit, a failure, a finished agent) shows over the count.
+const shownMood = (stored: RockyMood, now: number): Shown => {
+  if (stored.waiting === true) return { ...stored, mood: 'waiting', detail: '' }
   const base: RockyMood =
     isMood(stored.mood) && stored.until > now ? stored : { ...stored, mood: 'idle', detail: '' }
   const n = friendsAt(stored, now)
@@ -235,7 +259,7 @@ const shownMood = (stored: RockyMood, now: number): RockyMood => {
   const counting =
     n > 0 && !said && (base.mood === 'idle' || ((base.mood === 'working' || base.mood === 'thinking') && base.detail === ''))
   return counting
-    ? { ...base, mood: 'working', detail: `friends friends: ${Math.min(n, MAX_FRIENDS_SHOWN)} working` }
+    ? { ...base, mood: 'working', detail: `friends: ${Math.min(n, MAX_FRIENDS_SHOWN)} working` }
     : base
 }
 
@@ -290,30 +314,46 @@ type Clocked = StateDollar & Judging & { clock: { now: () => Promise<number> } }
 type Ticking = LiveDollar
 
 // The one way a mood changes. `change` sees the stored mood and answers the
-// next one, or undefined to leave it; a change bumps `seq` and stamps `until`
-// from a clock read taken just before the write. It writes only where Rocky is
-// allowed, checked right before the write.
-const apply = async (
-  $: Clocked,
-  change: (m: RockyMood, now: number) => (Pick<RockyMood, 'mood' | 'detail' | 'gen'> & { ttl?: number; says?: boolean }) | undefined,
-) => {
+// next one, or undefined to leave it; a change stamps `until` from a
+// clock read taken just before the write. It writes only where Rocky is
+// allowed, checked right before the write. Whether the session waits for the
+// person goes along with every write, and by itself if only that changed.
+type Change = Pick<RockyMood, 'mood' | 'detail' | 'gen'> & { ttl?: number; says?: boolean; rest?: RockyMood['rest'] }
+const apply = async ($: Clocked, change: (m: RockyMood, now: number) => Change | undefined) => {
   const now = await $.clock.now()
   if (!(await allowed($))) return false
   let wrote = false
   await update($, moodAtom, (m): RockyMood => {
     const next = change(m, now)
     wrote = next !== undefined // each attempt decides afresh (a retry may write nothing)
-    if (!next) return m
-    const { ttl, says, ...mood } = next
+    if (!next) return m.waiting === isWaiting ? m : { ...m, waiting: isWaiting }
+    const { ttl, says, rest, ...mood } = next
     return {
       ...mood,
       says: says === true,
-      seq: m.seq + 1,
       until: now + (ttl ?? TTL_MS[next.mood]),
       friendStarts: m.friendStarts,
+      waiting: isWaiting,
+      rest: rest ?? m.rest,
     }
   })
   return wrote
+}
+
+// The mood that is showing, left as it is, but for the words of the rest after it.
+const held = (m: RockyMood, now: number, rest: RockyMood['rest']): Change | undefined =>
+  m.rest === rest
+    ? undefined
+    : { mood: m.mood, detail: m.detail, gen: m.gen, ttl: m.until - now, says: m.says, rest }
+
+// A call starts to work. A face the assistant set holds while it lasts, and so
+// does a worry: a call that succeeds ends that. The line is for after them, too.
+const workOn = (m: RockyMood, now: number, line: string): Change | undefined => {
+  const rest = m.rest === 'turn' ? 'turn' : ''
+  lastWords = line
+  return m.until > now && (m.says === true || m.mood === 'worry')
+    ? held(m, now, rest)
+    : { mood: 'working', detail: line, gen: m.gen, rest }
 }
 
 // A turn boundary: `gen` moves, the mood and its expiry do not.
@@ -380,6 +420,8 @@ const tick = async ($: Ticking, st: Ticker) => {
       st.lastNow = now
       st.n = (await update($, frameAtom, (f): Frame => ({ n: (f.n + 1) % FRAMES, now }))).n
       st.k = 0
+      // A write of the question that was refused is made up for here.
+      if ((await read($, moodAtom)).waiting !== isWaiting) await apply($, () => undefined).catch(quiet)
       await pulseLive($, now)
     } else {
       st.k++
@@ -628,6 +670,19 @@ const fallbackLine = (tool: string) => {
   return name === '' ? 'work work' : `work work: ${name}`
 }
 
+// The server of an MCP tool, or '' for any other tool.
+const serverOf = (tool: string) => {
+  const parts = tool.split('__')
+  return tool.startsWith('mcp__') && parts.length >= 3 ? clean(parts[1] ?? '') : ''
+}
+
+// A call that failed is named by its tool alone, never by what it was given or
+// what came back.
+const failedLine = (tool: string) => {
+  const name = clean(serverOf(tool) || tool, ROOM - 'worry:  failed'.length)
+  return name === '' ? '' : `worry: ${name} failed`
+}
+
 // The bubble line for a tool call. Never throws: an input that is not what the
 // tool's type says falls back to the tool's name.
 const narrateLine = (tool: string, input: Readonly<Record<string, unknown>>, v: Verdict): string => {
@@ -656,15 +711,11 @@ const narrateLine = (tool: string, input: Readonly<Record<string, unknown>>, v: 
       case 'Agent':
       case 'Task': {
         const kind = typeof input.subagent_type === 'string' ? clean(input.subagent_type) : ''
-        return kind === '' ? 'friend friend' : `friend friend: ${kind}`
+        return kind === '' ? 'friend friend' : `friend: ${kind}`
       }
       default: {
-        if (tool.startsWith('mcp__')) {
-          const parts = tool.split('__')
-          const server = parts.length >= 3 ? clean(parts[1] ?? '') : ''
-          if (server !== '') return `tool tool: ${server}`
-        }
-        return fallbackLine(tool)
+        const server = serverOf(tool)
+        return server === '' ? fallbackLine(tool) : `tool tool: ${server}`
       }
     }
   } catch {
@@ -718,7 +769,6 @@ let config: PluginOptions = {} // the plugin's options, as register received the
 // session (at its first check) so later checks cost nothing. A failed or missing
 // answer stays closed until the next session.start, or /rocky asks again.
 let workChecked: { path: string; ok: boolean } | undefined
-let lastPre: Promise<unknown> = Promise.resolve() // the latest tool call's start-of-call write
 let closed = false // the person closed the pane: it stays closed until /rocky or a new session
 let parked = false // Rocky closed the pane himself (sent away): a later allowed turn opens it again
 
@@ -853,8 +903,44 @@ const rememberClosed = async ($: Ticking) => {
 const returnToPane = ($: Ticking) => {
   if (!parked || closed) return
   parked = false
+  void lookAtState($)
   $.ui.open({ id: PANE, title: TITLE }).catch(quiet)
 }
+
+// ---- questions: does the session wait for the person? -----------------------
+// The engine says so itself, as an event at each change (`session.state`), and
+// when asked. A menu the person opened is no question.
+let isWaiting = false
+let changes = 0 // events heard, so an answer that one overtook is dropped
+const hear = (state: SessionState | undefined) => {
+  isWaiting = state?.status === 'waiting' && state.waitingFor !== 'dialog open'
+}
+
+// Asked where an event may have been missed, or its write refused: when Rocky
+// comes back, on /rocky, when a session (or a reload) starts, and when it is idle.
+// An idle session has no turn, whatever is stored: the end of one may have been
+// missed. (Not if a prompt or an event overtook the answer.)
+let turns = 0 // main turns whose start was written
+const lookAtState = async ($: Clocked) => {
+  try {
+    const before = changes
+    const turn = turns
+    const { state } = await $.session.info()
+    const isNews = changes === before
+    if (isNews) hear(state)
+    const noTurn = isNews && state?.status === 'idle'
+    await apply($, (m, now) => (noTurn && m.rest === 'turn' && turns === turn ? held(m, now, '') : undefined))
+  } catch {
+    // the next change tells
+  }
+}
+
+// The calls a person was asked about, by id, until they settle or a turn ends.
+const asked = new Set<string>()
+const NOT_THAT = 'okay okay: not that'
+// The person said no to a call of the main turn, and it has started none since:
+// its end is no cheer, and what still runs beside it does not replace the line.
+let saidNo = false
 
 // ---- friends: the subagents -------------------------------------------------
 // A subagent's spawn is a +1 and its own `turn.complete` (carrying its agent id,
@@ -950,9 +1036,9 @@ const friendStarted = async ($: Clocked, agentId: string, type: string, cwd: str
 }
 
 // A mood that is still showing and must not be replaced by a finished agent's: a
-// question, a failure, or an outcome. (Idle, working and expired ones may be.)
+// face the assistant set, a failure, or an outcome. (Others may be.)
 const holdsTheBubble = (m: RockyMood, now: number) =>
-  m.until > now && (m.says === true || m.mood === 'worry' || m.mood === 'happy' || (m.mood === 'thinking' && m.detail !== ''))
+  m.until > now && (m.says === true || m.mood === 'worry' || m.mood === 'happy')
 
 // An agent ended: one fewer, and a mood for how its report says it went.
 const friendFinished = async ($: Clocked, agentId: string, reason: unknown, answer: unknown) => {
@@ -972,7 +1058,7 @@ const friendFinished = async ($: Clocked, agentId: string, reason: unknown, answ
   if (status === undefined) return
   const out = agentOutcome(type, status)
   await apply($, (m, now) =>
-    holdsTheBubble(m, now) ? undefined : { mood: out.mood, detail: out.detail, gen: m.gen, ttl: out.ttl },
+    saidNo || holdsTheBubble(m, now) ? undefined : { mood: out.mood, detail: out.detail, gen: m.gen, ttl: out.ttl },
   )
 }
 
@@ -997,17 +1083,17 @@ let lastSaidAt = Number.NEGATIVE_INFINITY
 
 // The context fill (a whole percent) the last measure showed, so only an upward
 // crossing of 80 or 90 speaks. Undefined until a measure has been seen.
-const CONTEXT_LINE = 'brain full full: '
+const CONTEXT_LINE = 'brain full: '
 const CONTEXT_WORRY_MS = 20000
 const COMPACT_HAPPY_MS = 6000
 let lastPercent: number | undefined
 
 // A mood that must not be replaced by a context or compaction line: a face the
-// assistant set, a question, an outcome. Rocky's own context worry may be.
+// assistant set, a failure, an outcome. Rocky's own context worry may be.
 const holdsAgainstSession = (m: RockyMood, now: number) =>
   holdsTheBubble(m, now) && !(m.says !== true && m.mood === 'worry' && m.detail.startsWith(CONTEXT_LINE))
 
-const SAID_TTL_MS: Record<Mood, number> = { happy: 6000, worry: 30000, thinking: 60000, working: 20000, idle: 0 }
+const SAID_TTL_MS: Record<OwnMood, number> = { happy: 6000, worry: 30000, thinking: 60000, working: 20000, idle: 0 }
 
 const MOOD_TOOL_SPEC = {
   name: ROCKY_TOOL_NAME,
@@ -1124,7 +1210,9 @@ export const register: Register = (on, options) => {
       // no tool, no face from the assistant: the rest still works
     }
 
-    // A reload re-runs this: clear whatever mood the last session left.
+    // A reload re-runs this: clear whatever mood it left, but not the words of the
+    // rest (a new session begins with 'ready' stored), and ask what goes on now.
+    void lookAtState($)
     try {
       await apply($, m => ({ mood: 'idle', detail: '', gen: m.gen }))
       await inFriendsChain(() => resetFriends($))
@@ -1169,6 +1257,7 @@ export const register: Register = (on, options) => {
     closed = false
     if (await allowed($)) await update($, closedAtom, () => '')
     await ensureTicker($).catch(quiet)
+    void lookAtState($)
     if (await allowed($)) {
       parked = false
       await $.ui.open({ id: PANE, title: TITLE })
@@ -1182,6 +1271,10 @@ export const register: Register = (on, options) => {
   // and turn.complete with an agentId (a subagent's loop) do nothing here,
   // while a subagent's tool calls still move Rocky.
   on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      asked.clear()
+      saidNo = false
+    }
     if (!(await allowed($))) {
       // The directory changed under the session: Rocky leaves (the pane closes
       // even if no ticker is running).
@@ -1194,7 +1287,13 @@ export const register: Register = (on, options) => {
     // the pane opened (as the tool path does), so two callers cannot both open it.
     if (await allowed($)) returnToPane($)
     if (closed) void rememberClosed($).catch(quiet)
-    if (!e.agentId) await apply($, m => ({ mood: 'thinking', detail: '', gen: m.gen + 1 }))
+    if (!e.agentId) {
+      await apply($, m => {
+        lastWords = ''
+        turns++
+        return { mood: 'thinking', detail: '', gen: m.gen + 1, rest: 'turn' }
+      })
+    }
 
     return next(e)
   })
@@ -1211,6 +1310,9 @@ export const register: Register = (on, options) => {
       }
       return done
     }
+    asked.clear()
+    const no = saidNo
+    saidNo = false
     if (!(await allowed($))) {
       await standDown($).catch(quiet) // idempotent: closes a pane left open
       return next(e)
@@ -1220,10 +1322,16 @@ export const register: Register = (on, options) => {
     const done = await next(e)
 
     // A face the assistant set holds through the turn's end (the gen bump above
-    // has already happened, and the late-settle guard rests on that).
-    await apply($, (m, now) =>
-      m.says === true && m.until > now ? undefined : { mood: 'happy', detail: '', gen: m.gen + 1 },
-    )
+    // has already happened, and the late-settle guard rests on that). Only a turn
+    // that answered is a happy one, and not where a person's no was the last word.
+    const rest = e.reason === 'answer' && !no ? 'done' : 'stopped'
+    const end = { answer: ['happy', ''], aborted: ['idle', ''], other: ['worry', 'worry: turn failed'] } as const
+    const [mood, detail] = end[e.reason === 'answer' || e.reason === 'aborted' ? e.reason : 'other']
+    await apply($, (m, now) => {
+      if (m.says === true && m.until > now) return held(m, now, rest)
+      if (no && mood !== 'worry') return { mood: 'thinking', detail: NOT_THAT, gen: m.gen + 1, ttl: HAPPY_MS, rest }
+      return { mood, detail, gen: m.gen + 1, rest }
+    })
 
     return done
   })
@@ -1249,6 +1357,7 @@ export const register: Register = (on, options) => {
   // The hook awaits nothing of Rocky's: his pre-write and post-write run beside
   // the call, and the result goes back exactly as `next` produced it.
   on('tool.call', async ($, e, next) => {
+    if (!e.agentId) saidNo = false
     let gen: number | undefined
     let shape: Shape = { line: fallbackLine(e.tool) } // narrated from the input in the chain below
     const pre = (async () => {
@@ -1262,22 +1371,20 @@ export const register: Register = (on, options) => {
       shape = narrate(e.tool, e, v)
       // Back from being sent away: the pane we closed opens again.
       returnToPane($)
-      // Worry holds through the next call's start; a call that succeeds ends it.
       void ensureTicker($).catch(quiet)
       await apply($, (m, now) => {
         gen = m.gen
-        // a face the assistant set holds while it lasts, and so does a worry
-        if (m.says === true && m.until > now) return undefined
-        // a worry that has run out no longer holds
-        return m.mood === 'worry' && m.until > now
-          ? undefined
-          : { mood: 'working', detail: shape.line, gen: m.gen }
+        return saidNo ? undefined : workOn(m, now, shape.line)
       })
     })().catch(quiet)
-    lastPre = pre // the permission check (inside `next`) waits for it before it writes
 
     const ran = await next(e)
     const failed = 'deny' in ran ? ran.deny !== undefined : ran.isError === true
+    // The dialog closes after the call it refused has settled, but before one it
+    // allowed has run. (With two dialogs in a row, one that ran and failed under
+    // the second reads as a no.)
+    const refused = asked.delete(e.tool_use_id) && failed && isWaiting
+    if (refused && !e.agentId) saidNo = true
     // The result as the model read it: only a count of failed tests is ever taken
     // from it (see outcome.ts).
     const text = 'text' in ran && typeof ran.text === 'string' ? ran.text : undefined
@@ -1287,15 +1394,22 @@ export const register: Register = (on, options) => {
         if (started === undefined) return
         await apply($, (m, now) => {
           if (m.gen !== started) return undefined // a turn boundary passed: late
+          if (refused) {
+            lastWords = NOT_THAT
+            return { mood: 'thinking', detail: NOT_THAT, gen: m.gen }
+          }
+          if (saidNo) return undefined
           const outcome = outcomeFor(shape.kind, shape.runner, failed, text)
+          // a call that ended in words of its own is not what he does any more
+          if ((outcome || failed) && lastWords === shape.line) lastWords = ''
           if (outcome) return { ...outcome, gen: m.gen }
-          if (failed) return { mood: 'worry', detail: '', gen: m.gen }
+          if (failed) return { mood: 'worry', detail: failedLine(e.tool), gen: m.gen }
           // the assistant's own face is not undone by a call that ends
           if (m.says === true && m.until > now) return undefined
-          // a question put to the person, or a worry, is over once the call ran
-          return m.mood === 'worry' || m.mood === 'thinking'
-            ? { mood: 'working', detail: shape.line, gen: m.gen }
-            : undefined
+          // a worry is over once a call ran
+          if (m.mood !== 'worry' && m.mood !== 'thinking') return undefined
+          if (lastWords === '' || lastWords === NOT_THAT) lastWords = shape.line
+          return { mood: 'working', detail: shape.line, gen: m.gen }
         })
       })
       .catch(quiet)
@@ -1373,24 +1487,37 @@ export const register: Register = (on, options) => {
 
   // Observes the permission verdict and changes nothing: what `next` settled to
   // goes back as it came (an ask handed up as heard stays the engine's own).
-  // A person is being asked: Rocky wonders, for a minute or until the call goes on.
+  // Notes the calls a person is asked about, to know their no from a failure.
   on('tool.check', async ($, e, next) => {
     // (A throw from `await next(e)` itself is left to the `.catch`, which re-runs the chain beneath, as documented.)
     const r = await next(e)
     // Nothing here may throw before `return r`: the verdict goes back untouched.
     try {
-      // (not for Rocky's own tool: he does not wonder about his own face)
-      if (e.tool !== ROCKY_TOOL && isPersonAsk(r?.decision, e.approver)) {
-        // after the call's own start-of-call write, so the question is the last word
-        void lastPre
-          .then(() => apply($, m => ({ mood: ASK.mood, detail: ASK.detail, gen: m.gen, ttl: ASK.ttl })))
-          .catch(quiet)
-      }
+      // (not Rocky's own tool: it answers itself, so nothing would take its id out)
+      if (e.tool !== ROCKY_TOOL && e.tool_use_id && isPersonAsk(r?.decision, e.approver)) asked.add(e.tool_use_id)
     } catch {
-      // Rocky's wondering is not worth the verdict
+      // Rocky's note is not worth the verdict
     }
     return r
   }).catch(($, e, next) => next(e))
+
+  // Observes what the session does. After the answer to a question Rocky goes on
+  // with what he did before it, however long that took.
+  on('session.state', ($, e, next) => {
+    const was = isWaiting
+    changes++
+    hear(e)
+    if (was !== isWaiting) {
+      const goesOn = was && e.status === 'busy'
+      void apply($, m =>
+        goesOn && !m.says && (m.mood === 'working' || m.mood === 'thinking')
+          ? { mood: m.mood, detail: m.detail, gen: m.gen }
+          : undefined,
+      ).catch(quiet)
+    }
+    if (e.status === 'idle') void lookAtState($)
+    return next(e)
+  })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     if (!(await allowed($))) return next(e)
@@ -1418,7 +1545,7 @@ export const register: Register = (on, options) => {
       } else {
         // The bubble below and the helper get their mood from this one draw.
         const cell = await read($, { plugin: 'engine', key: 'cellPixels' }).catch(() => undefined)
-        const change = `${m.seq} ${m.mood} ${m.detail}`
+        const change = `${m.mood} ${lineFor(m)}` // what is seen, so that nothing else wakes the helper
         // The person may have closed the pane during this draw.
         if (!closed) wantLive($, { mood: m.mood, change, size: pictureSize(box, cell) }, paneSide($))
       }
@@ -1438,7 +1565,7 @@ export const register: Register = (on, options) => {
       )
     }
 
-    const frames = ART[m.mood] ?? ART.idle
+    const frames = ART[drawnAs(m.mood)]
     const { rows: art, center } = fit(frames[frame.n % frames.length] ?? [], columns)
 
     return (

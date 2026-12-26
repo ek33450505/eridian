@@ -73,6 +73,16 @@ describe('power', () => {
     expect(planFor({ ...calm, mood: 'thinking', quietMs: 600_000 }).paused).toBe(false)
   })
 
+  test('a question gets 30 at first, then what idle gets: 15, and rest', () => {
+    const asked = { ...calm, mood: 'waiting' } as const
+    expect(planFor(asked)).toEqual({ mood: 'waiting', fps: 30, budget: POWER.mainsBudgetMs, paused: false })
+    expect(planFor({ ...asked, quietMs: 4999 }).fps).toBe(30)
+    expect(planFor({ ...asked, quietMs: 5000 })).toMatchObject({ fps: 15, paused: false })
+    expect(planFor({ ...asked, quietMs: 44_999 }).paused).toBe(false)
+    expect(planFor({ ...asked, quietMs: 45_000 }).paused).toBe(true)
+    expect(planFor({ ...asked, focus: 'blurred', quietMs: 20_000 })).toMatchObject({ fps: 10, paused: true })
+  })
+
   test('a blurred window gets 10, and pauses after 20 s of idle', () => {
     const away = { ...calm, focus: 'blurred' } as const
     expect(planFor({ ...away, mood: 'working' })).toMatchObject({ fps: 10, paused: false })
@@ -307,6 +317,8 @@ const setUp = (on: On, options: Options = {}) => {
     return answer(seen.cwd)
   })
   on('session.id', () => answer(seen.session))
+  on('session.info', () => answer({ state: { status: 'busy' } }) as never)
+  on('session.state', (_, e) => ({ status: e.status }))
   on('session.machine', () =>
     answer({ sysname: options.sysname ?? 'Darwin', machine: 'arm64', release: '27', packageManagers: [], runtimes: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -504,7 +516,7 @@ test('the bubble and the helper have the same mood, and no built-in picture come
   seen.pictures.length = 0
   await $.turn.start({ text: 'go', turnId: 't1' })
   await settle()
-  expect(await ui.find({ type: 'Text', text: /question\?/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /hmm hmm hmm/ })).toBeTruthy()
   expect(seen.helper().told.slice(-2)).toEqual(['mood thinking', 'fps 30'])
 
   await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -512,7 +524,7 @@ test('the bubble and the helper have the same mood, and no built-in picture come
   expect(await ui.find({ type: 'Text', text: /run run: ls/ })).toBeTruthy() // looking draws it again
   expect(seen.helper().told.slice(-1)).toEqual(['mood working'])
   await pass(21_000) // the mood runs out, though nothing wrote that
-  expect(await ui.find({ type: 'Text', text: /\|\s+\.\.\.\s+\|/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /run run: ls/ })).toBeTruthy() // his words stay while the turn runs
   expect(seen.helper().told.slice(-2)).toEqual(['mood idle', 'fps 15'])
   expect(seen.pictures.filter(file => file.endsWith('.png'))).toEqual([])
 })
@@ -528,6 +540,39 @@ test('it rests after 45 s of idle and wakes at once', async ($, on) => {
   await settle()
   await ui.find({ type: 'Image' }) // looking draws it again
   expect(seen.helper().told.slice(-3)).toEqual(['resume', 'mood thinking', 'fps 30'])
+})
+
+test('a question left open rests, whatever goes on beneath it, and the answer wakes him', async ($, on) => {
+  const seen = setUp(on)
+  const { ui, pass } = await open($, seen)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'pwd' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await settle()
+  await ui.find({ type: 'Image' }) // looking draws it again
+  expect(seen.helper().told.slice(-2)).toEqual(['mood waiting', 'fps 30'])
+  await pass(20_000)
+  expect(seen.helper().told.slice(-1)).toEqual(['fps 15'])
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await pass(27_000)
+  expect(seen.helper().told.slice(-1)).toEqual(['pause'])
+
+  await $.session.state({ status: 'busy' })
+  await settle()
+  await ui.find({ type: 'Image' })
+  expect(seen.helper().told.slice(-3)).toEqual(['resume', 'mood working', 'fps 30'])
+})
+
+test('a write that changes nothing to be seen does not wake him', async ($, on) => {
+  const seen = setUp(on)
+  const { ui, pass } = await open($, seen)
+  await pass(47_000)
+  expect(seen.helper().told.slice(-1)).toEqual(['pause'])
+  await $.tool.call({ tool: 'mcp__rocky-buddy__rocky_mood', mood: 'idle', line: '' } as never)
+  await settle()
+  await ui.find({ type: 'Image' })
+  await pass(415)
+  expect(seen.helper().told.slice(-1)).toEqual(['pause'])
 })
 
 test('on battery it slows down; that is looked up once a minute, and not while it rests', { timeoutMs: 20_000 }, async ($, on) => {
@@ -671,7 +716,7 @@ test('a draw that comes while the pane closes starts nothing', async ($, on) => 
   await $.command.run({ command: 'rocky', args: 'close' } as never)
   // The kit leaves the pane mounted, so a new mood draws it once more.
   await $.turn.start({ text: 'go', turnId: 't1' })
-  expect(await ui.find({ type: 'Text', text: /question\?/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /hmm hmm hmm/ })).toBeTruthy()
   await pass(830)
   expect(seen.helpers).toHaveLength(1)
   expect(seen.running()).toBe(0)
