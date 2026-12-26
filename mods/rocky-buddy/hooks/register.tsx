@@ -4,17 +4,15 @@ import type {
   PluginOptions,
   Register,
   StateDollar,
-  TimerCall,
-  UiBlitArgs,
-  UiBlitResult,
 } from 'claude-code'
 
 import type { Fallback, Frame, Friends, Mood, RockyMood } from '../types'
+import { isLiveOn, isMotionReduced, livePicture, NOT_MOUNTED, pictureSize, pulseLive, renewLive, stopLive, TARGET, wantLive, withoutLive } from './live'
+import type { LiveDollar, PaneSide } from './live'
 import { agentOutcome, agentStatus, ASK, isPersonAsk, outcomeFor } from './outcome'
 import type { Kind } from './outcome'
 
-const PANE = 'rocky'
-const IMAGE_KEY = 'rocky'
+const { requestId: PANE, key: IMAGE_KEY } = TARGET
 const TITLE = 'Rocky'
 // The one ticker runs at the picture's frame rate (12 fps) while blits land.
 // Only every fifth tick writes the frame atom (about 415 ms), which is what the
@@ -65,9 +63,6 @@ const framePath = (root: string, mood: unknown, i: number) =>
 // its alt there"), or a file the terminal cannot read ("a file this terminal
 // cannot read"): UiBlitResult carries them as text, with no code.
 const ALT_DENY = /\bdraw(?:s|ing)? its `?alt\b|\bfile this terminal cannot read\b/i
-// "Not mounted" (or a size that is not the mounted one): the pane is closed or
-// being resized. Transient, and never a reason to give up on pictures.
-const NOT_MOUNTED = /\bmounted\b/i
 // Any other refusal (a bad source, cells that do not decode, one we do not know)
 // that repeats this many times in a row, with no success between, is treated as
 // permanent too: about 3.3 s at the slow rate.
@@ -93,6 +88,11 @@ const friendsAtom = atom({ plugin: 'rocky-buddy', key: 'friends' } as const, {} 
 // draws the Image's alt instead. session.start puts it back.
 const fallbackAtom = atom({ plugin: 'rocky-buddy', key: 'fallback' } as const, 'image' satisfies Fallback, {
   shape: 'fallback-1',
+})
+// The session in which the person closed the pane, or ''. It outlives a reload,
+// which runs session.start again and must not bring the pane back.
+const closedAtom = atom({ plugin: 'rocky-buddy', key: 'closed' } as const, '' as string, {
+  shape: 'closed-1',
 })
 const frameAtom = atom({ plugin: 'rocky-buddy', key: 'frame' } as const, { n: 0, now: 0 } satisfies Frame, {
   shape: 'frame-2',
@@ -287,15 +287,7 @@ const quiet = () => {}
 // What the work guard reads, fresh each time it is asked.
 type Judging = Pick<EngineInterface, 'session' | 'env' | 'fs'>
 type Clocked = StateDollar & Judging & { clock: { now: () => Promise<number> } }
-type Ticking = Clocked & {
-  clock: { every: TimerCall }
-  plugin: { root: string }
-  ui: {
-    blit: (args: UiBlitArgs) => Promise<UiBlitResult>
-    close: EngineInterface['ui']['close']
-    open: EngineInterface['ui']['open']
-  }
-}
+type Ticking = LiveDollar
 
 // The one way a mood changes. `change` sees the stored mood and answers the
 // next one, or undefined to leave it; a change bumps `seq` and stamps `until`
@@ -357,6 +349,14 @@ let useImages = true // false once the terminal said, twice, it draws the alt
 let altDenies = 0
 let otherDenies = 0
 
+// What the helper that draws Rocky live asks of the pane (see live.ts). While its
+// pictures are on the screen the ticker swaps none and only stamps.
+const paneSide = ($: Ticking): PaneSide => ({
+  allowed: async () => (await allowed($)) && !closed,
+  onShown: () => void ensureTicker($, true, SLOW_MS).catch(quiet),
+  onLost: () => void ensureTicker($, true, FAST_MS).catch(quiet),
+})
+
 const tick = async ($: Ticking, st: Ticker) => {
   if (st.dead || st.busy) return
   st.busy = true
@@ -380,17 +380,18 @@ const tick = async ($: Ticking, st: Ticker) => {
       st.lastNow = now
       st.n = (await update($, frameAtom, (f): Frame => ({ n: (f.n + 1) % FRAMES, now }))).n
       st.k = 0
+      await pulseLive($, now)
     } else {
       st.k++
       now = st.lastNow + st.k * st.period
     }
-    if (st.dead || !useImages) return
+    if (st.dead || !useImages || livePicture()) return
 
     // The mood is read each tick (a state read at 12 Hz): a write to it must
     // show within a frame. Expiry is judged on the estimated clock.
     const m = await read($, moodAtom)
     const mood: unknown = shownMood(m, now).mood
-    const file = framePath($.plugin.root, mood, pictureFrame(st.n, st.k))
+    const file = framePath($.plugin.root, mood, isMotionReduced() ? 0 : pictureFrame(st.n, st.k))
     const blit = await $.ui.blit({ requestId: PANE, key: IMAGE_KEY, source: { file, format: 'png' } })
     if (st.dead) return
 
@@ -427,6 +428,7 @@ const tick = async ($: Ticking, st: Ticker) => {
 }
 
 const ensureTicker = async ($: Ticking, restart = false, period = FAST_MS) => {
+  if (closed) return // nothing to animate until /rocky
   const now = await $.clock.now()
   const seen = ticker
   const frame = await read($, frameAtom)
@@ -443,6 +445,7 @@ const ensureTicker = async ($: Ticking, restart = false, period = FAST_MS) => {
     await standDown($) // an old ticker, if any, stops too
     return
   }
+  if (closed) return // while this read
 
   // The new timer first: if `$.clock.every` throws, the old ticker is kept and
   // the error goes to the caller.
@@ -716,6 +719,7 @@ let config: PluginOptions = {} // the plugin's options, as register received the
 // answer stays closed until the next session.start, or /rocky asks again.
 let workChecked: { path: string; ok: boolean } | undefined
 let lastPre: Promise<unknown> = Promise.resolve() // the latest tool call's start-of-call write
+let closed = false // the person closed the pane: it stays closed until /rocky or a new session
 let parked = false // Rocky closed the pane himself (sent away): a later allowed turn opens it again
 
 // An absolute path as lower-cased NFC segments; undefined if it is not
@@ -813,6 +817,12 @@ const allowed = async ($: Judging) => (await verdict($)).ok
 // harmless). `from` is a ticker that is stopping itself: it dies too.
 const standDown = async ($: Ticking, from?: Ticker) => {
   if (from) from.dead = true
+  parked = true
+  await Promise.all([silence($), $.ui.close({ id: PANE }).catch(quiet)])
+}
+
+// Stops what moves: the ticker and the helper.
+const silence = async ($: Ticking) => {
   const old = ticker
   ticker = undefined
   if (old) old.dead = true
@@ -821,8 +831,29 @@ const standDown = async ($: Ticking, from?: Ticker) => {
   } catch {
     // gone either way
   }
-  parked = true
-  await $.ui.close({ id: PANE }).catch(quiet)
+  void stopLive($).catch(quiet) // it may take half a second, which no turn should wait for
+}
+
+// The person closed the pane, by its mark or with `/rocky close`.
+const closeForGood = async ($: Ticking) => {
+  closed = true
+  parked = false
+  await silence($)
+  await rememberClosed($)
+}
+
+// Under the session's id, which changes with a /clear: a turn notes the new one.
+const rememberClosed = async ($: Ticking) => {
+  if (!(await allowed($))) return
+  const session = await $.session.id()
+  await update($, closedAtom, was => (closed ? session : was))
+}
+
+// Opens the pane again after Rocky was sent away, unless the person closed it.
+const returnToPane = ($: Ticking) => {
+  if (!parked || closed) return
+  parked = false
+  $.ui.open({ id: PANE, title: TITLE }).catch(quiet)
 }
 
 // ---- friends: the subagents -------------------------------------------------
@@ -1032,6 +1063,17 @@ const registerMoodTool = async ($: Pick<EngineInterface, 'tool'>) => {
   await $.tool.register(MOOD_TOOL_SPEC as never)
 }
 
+// Whether the person closed the pane earlier in this same session: a reload runs
+// session.start again.
+const wasClosed = async ($: Pick<EngineInterface, 'session'> & StateDollar) => {
+  try {
+    const session = await read($, closedAtom)
+    return session !== '' && session === (await $.session.id())
+  } catch {
+    return false
+  }
+}
+
 export const register: Register = (on, options) => {
   config = options
 
@@ -1043,12 +1085,15 @@ export const register: Register = (on, options) => {
     otherDenies = 0
     lastSaidAt = Number.NEGATIVE_INFINITY // a new session may set a face at once
     lastPercent = undefined
+    renewLive()
+    closed = await wasClosed($)
 
     // The command exists everywhere, so /rocky can say why he is not here.
     try {
       await $.command.register({
         name: 'rocky',
         description: 'Show Rocky, the helper in a side pane (personal sessions only)',
+        argumentHint: '[close]',
       })
     } catch {
       // the pane still opens without its slash command
@@ -1067,7 +1112,7 @@ export const register: Register = (on, options) => {
     } catch {
       // a later turn, call or /rocky tries again
     }
-    if (await allowed($)) {
+    if (!closed && (await allowed($))) {
       parked = false // opened here: the turn.start reopen has nothing to do
       $.ui.open({ id: PANE, title: TITLE }).catch(quiet)
     }
@@ -1091,7 +1136,22 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'rocky' }, async $ => {
+  // The person's close stands: nothing brings the pane back but /rocky or a new
+  // session. (Our own close does not come here: a plugin's hooks skip its calls.)
+  on('ui.close', async ($, e, next) => {
+    const done = await next(e)
+    if (e.id === PANE) await (e.origin.kind === 'person' ? closeForGood($) : silence($)).catch(quiet)
+    return done
+  })
+
+  // The helper ends with the session (Claude Code itself often ends it first).
+  // After a /clear or a /resume the process goes on, and the pane with it.
+  on('session.end', async ($, e, next) => {
+    if (e.reason !== 'clear' && e.reason !== 'resume') await stopLive($, true).catch(quiet)
+    return next(e)
+  })
+
+  on('command.run', { command: 'rocky' }, async ($, e) => {
     workChecked = undefined // asked for by the person: look at the work folder again
     const v = await verdict($)
     if (!v.ok) {
@@ -1099,6 +1159,15 @@ export const register: Register = (on, options) => {
         text: v.why === 'work' ? 'Rocky stays home in work sessions.' : 'Rocky only visits personal sessions.',
       }
     }
+    // Without fullscreen rendering Claude Code hears no mouse, so a click on the
+    // pane's close mark does nothing there. This is the way out that always works.
+    if (e.args.trim() === 'close') {
+      await closeForGood($)
+      await $.ui.close({ id: PANE }).catch(quiet)
+      return { text: 'Rocky rests. /rocky brings him back.' }
+    }
+    closed = false
+    if (await allowed($)) await update($, closedAtom, () => '')
     await ensureTicker($).catch(quiet)
     if (await allowed($)) {
       parked = false
@@ -1123,12 +1192,8 @@ export const register: Register = (on, options) => {
     // Back from being sent away: the pane we closed opens again.
     // `parked` is read after the answer, in the same breath as it is cleared and
     // the pane opened (as the tool path does), so two callers cannot both open it.
-    if (await allowed($)) {
-      if (parked) {
-        parked = false
-        $.ui.open({ id: PANE, title: TITLE }).catch(quiet)
-      }
-    }
+    if (await allowed($)) returnToPane($)
+    if (closed) void rememberClosed($).catch(quiet)
     if (!e.agentId) await apply($, m => ({ mood: 'thinking', detail: '', gen: m.gen + 1 }))
 
     return next(e)
@@ -1196,10 +1261,7 @@ export const register: Register = (on, options) => {
       }
       shape = narrate(e.tool, e, v)
       // Back from being sent away: the pane we closed opens again.
-      if (parked) {
-        parked = false
-        $.ui.open({ id: PANE, title: TITLE }).catch(quiet)
-      }
+      returnToPane($)
       // Worry holds through the next call's start; a call that succeeds ends it.
       void ensureTicker($).catch(quiet)
       await apply($, (m, now) => {
@@ -1350,8 +1412,18 @@ export const register: Register = (on, options) => {
       ))
 
     if (Image && fallback === 'image') {
-      const file = framePath($.plugin.root, m.mood, pictureFrame(frame.n, 0))
       const box = imageBox(columns, bodyRows)
+      if (!isLiveOn(config.live)) {
+        withoutLive($)
+      } else {
+        // The bubble below and the helper get their mood from this one draw.
+        const cell = await read($, { plugin: 'engine', key: 'cellPixels' }).catch(() => undefined)
+        const change = `${m.seq} ${m.mood} ${m.detail}`
+        // The person may have closed the pane during this draw.
+        if (!closed) wantLive($, { mood: m.mood, change, size: pictureSize(box, cell) }, paneSide($))
+      }
+      const png = framePath($.plugin.root, m.mood, isMotionReduced() ? 0 : pictureFrame(frame.n, 0))
+      const source = livePicture() ?? { file: png, format: 'png' as const }
       const margin = Math.floor((columns - box.columns) / 2)
       return (
         <Box flexDirection="column">
@@ -1360,7 +1432,7 @@ export const register: Register = (on, options) => {
             <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'}>{row}</Text>
           ))}
           <Box marginLeft={margin}>
-            <Image key={IMAGE_KEY} source={{ file, format: 'png' }} columns={box.columns} rows={box.rows} alt={lineFor(m)} />
+            <Image key={IMAGE_KEY} source={source} columns={box.columns} rows={box.rows} alt={lineFor(m)} />
           </Box>
         </Box>
       )

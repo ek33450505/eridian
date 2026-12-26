@@ -37,6 +37,8 @@ declare module 'claude-code' {
       mood: Shaped<RockyMood>
       frame: Shaped<Frame>
       fallback: Shaped<Fallback>
+      // the session in which the person closed the pane, or ''
+      closed: Shaped<string>
       friends: Shaped<Friends>
     }
   }

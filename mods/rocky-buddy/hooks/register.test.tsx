@@ -3247,6 +3247,24 @@ test('the mod adds nothing to the system prompt: its guidance rides the tool des
 
 // ---- round 2: a cooldown, and a face with no line of its own ----
 
+// Reported as "the bubble still showed ...": the line shows in a pane that is already open, for its 6 seconds.
+test('a line reaches an open pane at once, and stays its six seconds', async ($, on) => {
+  const clock = moodWorld(on)
+  await $.session.start(SESSION)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const says = async (line: RegExp) => Boolean(await ui.find({ type: 'Text', text: line }))
+  expect(await says(/\|\s+\.\.\.\s+\|/)).toBe(true)
+
+  await setFace($, 'happy', 'build done done wait go')
+  await settle()
+  expect(await says(/\| build done done wait go \|/)).toBe(true)
+  await clock.advance(5500)
+  expect(await says(/\| build done done wait go \|/)).toBe(true)
+  await clock.advance(1000)
+  expect(await says(/\|\s+\.\.\.\s+\|/)).toBe(true)
+  await ui.unmount()
+})
+
 test('a second rocky_mood call within five seconds is ignored, and answered ok', async ($, on) => {
   const clock = moodWorld(on)
   await $.session.start(SESSION)

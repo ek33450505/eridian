@@ -18,6 +18,12 @@
       "title": "Work projects folder",
       "description": "Rocky never appears in sessions inside this folder, even if it is also inside the personal folder.",
       "default": "~/Projects/work"
+    },
+    "live": {
+      "type": "boolean",
+      "title": "Live Rocky",
+      "description": "Draw Rocky live (Apple silicon Macs with Apple's developer tools). This compiles a small program from the plugin's sources on your Mac, once per version, and runs it while the pane is open. Off: the helper is neither compiled nor run, and the built-in pictures are used.",
+      "default": true
     }
   }
 }

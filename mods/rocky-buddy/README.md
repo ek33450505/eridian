@@ -1,6 +1,6 @@
 # rocky-buddy
 
-Rocky as an animated helper in a Claude Code side pane. A function-hooks mod: a small rock creature with five limbs and no face, drawn as 240x210 PNG frames (kitty graphics protocol, so Ghostty and kitty; other terminals and surfaces get an ASCII Rocky). He reacts to the session: thinking while the model works, hammering while a tool runs, worried when a tool fails, happy when a turn completes, otherwise idle.
+Rocky as an animated helper in a Claude Code side pane. A function-hooks mod: a small rock creature with five limbs and no face, drawn live by a small helper program on Macs with Apple silicon, and as 240x210 PNG frames elsewhere (kitty graphics protocol, so Ghostty and kitty; other terminals and surfaces get an ASCII Rocky). He reacts to the session: thinking while the model works, hammering while a tool runs, worried when a tool fails, happy when a turn completes, otherwise idle.
 
 ## Install
 
@@ -10,7 +10,12 @@ In Claude Code:
 /plugin install rocky-buddy --marketplace ek33450505/eridian
 ```
 
-Answer `y` to add the marketplace, pick a scope, and set the two folder options below (the defaults are fine if your projects live under `~/Projects`). Then `/rocky` opens the pane.
+Answer `y` to add the marketplace, pick a scope, and set the options below (the defaults are fine if your projects live under `~/Projects`). Then `/rocky` opens the pane, and `/rocky close` closes it.
+
+**This plugin compiles and runs a program on your Mac.** On a Mac with Apple silicon and Apple's developer tools, the first open pane compiles a small helper from the Swift sources in this plugin's `renderer/` folder, and runs it, as you, while the pane is open. It draws Rocky and does nothing else. Nothing is downloaded for it.
+
+- **To turn it off**, set the option `live` to false (when you install, or later in `/config`). The helper is neither compiled nor run then, and Rocky uses the built-in pictures.
+- **To remove what it left**, delete `~/.claude/plugins/data/rocky-buddy-eridian`. That folder holds only the compiled program, its frames and, after a failed build, a note about it.
 
 ## Personal sessions only
 
@@ -20,6 +25,7 @@ Rocky is for personal work. He is **allowed only when the session's directory is
 | --- | --- | --- |
 | `personalUnder` | `~/Projects/personal` | Rocky appears only in sessions inside this folder |
 | `workUnder` | `~/Projects/work` | Rocky never appears inside this folder |
+| `live` | on | Compile and run the helper program that draws Rocky live ([below](#live-rocky)). Off: the helper is neither compiled nor run, and he uses the built-in pictures |
 
 **Option rules.** A blank option means the default. Anything else must, after `~/` expansion from `$HOME`, be an absolute path with at least one segment. `~user`, an unexpanded `$`, a relative path, or a path that normalizes to nothing (`/`, `.`) is invalid, and an invalid option (either one) means Rocky is not allowed anywhere. A bad `workUnder` can therefore never switch the work check off; it switches Rocky off.
 
@@ -31,9 +37,24 @@ Where he is not allowed he does nothing: no pane, no timer, no state, every hook
 
 **Sent away means closed.** Whenever the answer is no (session start, each turn start and end, each tool call, each stamp, and when starting the ticker), any running ticker is cancelled and the pane is closed, whether or not a ticker was running. When the answer is yes again after that, the pane opens again at the next tool call or turn.
 
+## Closing the pane
+
+Closed by you, the pane stays closed until `/rocky` or a new session; a reload of the plugin does not bring it back. The close mark in its corner takes a click only with fullscreen rendering: otherwise Claude Code does not ask the terminal for mouse clicks, so no click reaches it. `/rocky close` works everywhere.
+
+## Live Rocky
+
+On a Mac with Apple silicon the first open pane builds the helper from the sources in `renderer/`, once, in a few seconds, with the Swift compiler of Apple's developer tools. Without those tools nothing is built and nothing asks you to install them. Until the first live frame, and wherever the helper cannot run, the pane shows the built-in pictures.
+
+- **Files.** The program and its frames are in the plugin's own data folder (`~/.claude/plugins/data/rocky-buddy-eridian` when installed as above). The program is `renderer-<key>`, whose key changes with the sources, so an update builds a new one. The frames are in `frames/<process id>/`, a few files that are written again and again and go when the helper ends. The first pane of a session clears what killed sessions left, and builds more than a day old that this session does not need; it does so with the option off, too.
+- **A build that fails** leaves `renderer-<key>.failed` with the reason and is tried again after a day. Delete that file to try sooner. A build that was ended from outside leaves no note and is tried again next time.
+- **What it can see.** The tools check, the build and the helper get none of your session's environment variables. The build gets `HOME`, the temporary folder and a `PATH` with only the system's own programs, so it uses Apple's compiler and no other.
+- **When it runs.** Only while the pane is open and drawn, one per session, and only where Rocky is allowed. It ends with the pane, the session or a reload, and so does a build that is still running. If it dies it is started again at most three times in five minutes; after that, or on a GPU that cannot do it, the session keeps the built-in pictures.
+- **Power.** 30 frames a second while something happens and 15 when idle; at most 10 while the terminal is not in front, and at most 15 on battery. After 45 seconds of idle (20 when not in front) he rests until his mood changes. The numbers are in `POWER` in `hooks/live.ts`.
+- **Reduced motion.** With `prefersReducedMotion` in Claude Code's settings, or the Mac's own Reduce Motion where that is not set, each mood is one still picture. It is read at the first open pane, and again whenever a helper starts. It counts for the built-in pictures too, also with `live` off, but not for the ASCII figure.
+
 ## Limits
 
-- **After a `cd` into a work folder**, at most about 4 or 5 of Rocky's own frames play (a few hundred milliseconds, no work data) before the pane closes. The picture ticks at 12 fps and only the ticker's stamps (about every 415 ms) ask; asking at the picture rate would cost two host reads per frame. The pane is closed by the next stamp, tool call or turn boundary, whichever comes first.
+- **After a `cd` into a work folder**, Rocky plays on for a few hundred milliseconds (4 or 5 built-in pictures, or about a dozen live frames; no work data) before the pane closes. The picture ticks at 12 fps and only the ticker's stamps (about every 415 ms) ask; asking at the picture rate would cost two host reads per frame. The pane is closed by the next stamp, tool call or turn boundary, whichever comes first.
 - **Case matching approximates the file system's case folding** (NFC plus lower-casing, the macOS default). A case-sensitive volume, or unusual Unicode folding, may differ.
 - **Symlinks, bind mounts and directories reached through links** are judged by the path the session reports, never by where it resolves (the mod API offers no realpath). A link from a personal folder into a work folder is a personal path.
 - **Narrated file names follow links too.** The bubble names a file by the path the tool call used, never where it resolves. A link inside a personal folder that points into a work folder is a personal path, so the target file's basename (unless its name looks sensitive) can appear in the bubble. This is the same symlink limit as the guard's.
