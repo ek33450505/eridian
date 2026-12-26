@@ -201,7 +201,10 @@ const LINES: Record<Mood, string> = {
   waiting: 'need you, question?',
 }
 const DONE = 'done done done'
-const YOUR_TURN = 'stopped: your turn' // only while nothing else is known to work
+// "Your turn" only while nothing else is known to work, see yourTurn.
+const STOPPED_YOUR_TURN = 'stopped: your turn'
+const FAILED_YOUR_TURN = 'failed: your turn'
+const TURN_FAILED = 'worry: turn failed'
 const YES_OR_NO = 'need you: yes, no?'
 // With fullscreen rendering the side pane draws in 23 columns: this much of a line is
 // seen. A fixed line fits; a name in one is cut, never the words after it.
@@ -216,10 +219,11 @@ const clip = (text: string, width: number) =>
 // knows; the dots are for every other rest. While the main turn runs he has not
 // come to rest, only his body has: his last words stay.
 const RESTS = new Map<unknown, string>([
-  ['ready', 'ready ready'],
+  ['ready', 'ready: ask me'],
   ['done', DONE],
   ['friends', DONE], // none that still counts
   ['stopped', 'stopped stopped'],
+  ['failed', TURN_FAILED],
 ])
 // The last line of a working or thinking Rocky in this turn, or '' (also after a
 // reload): then he says what a thinking one does.
@@ -245,9 +249,18 @@ const drop = (id: unknown) => {
 const dropAll = (agentId: string | undefined) => {
   for (const [id, call] of [...calls]) if (call.agentId === agentId) drop(id)
 }
-const lineFor = (m: Shown) => {
-  // (Friends that count are shown over an idle Rocky, so none does here.)
-  if (m.mood === 'idle' && m.rest === 'stopped' && isIdle) return YOUR_TURN
+// The words for a turn that ended without an answer, when it is the person's for certain; else ''.
+// (Not right after a friend ended: Claude may start a turn for its result.)
+const yourTurn = (m: Shown, now: number) => {
+  if (!isIdle || friendsAt(m, now) > 0 || now - friendEndedAt < SETTLE_MS) return ''
+  if (m.mood === 'idle' && m.rest === 'stopped') return STOPPED_YOUR_TURN
+  // (The worry is that of the turn, not another one that shows after it.)
+  const isFailed = m.mood === 'idle' || (m.mood === 'worry' && m.says !== true && m.detail === TURN_FAILED)
+  return isFailed && m.rest === 'failed' ? FAILED_YOUR_TURN : ''
+}
+const lineFor = (m: Shown, now: number) => {
+  const claim = yourTurn(m, now)
+  if (claim !== '') return claim
   if (m.mood === 'idle') return m.rest === 'turn' ? lastWords || LINES.thinking : (RESTS.get(m.rest) ?? LINES.idle)
   if (m.waiting === 'permission') return needLine()
   const said = typeof m.detail === 'string' ? clean(m.detail, MAX_LINE) : ''
@@ -263,7 +276,7 @@ const elapsed = (ms: number) => {
 // The line as drawn at clock `now`: that of a running command says how long it
 // has been. Nothing is written for it: the ticker's stamps draw the pane anyway.
 const lineAt = (m: Shown, now: number) => {
-  const line = lineFor(m)
+  const line = lineFor(m, now)
   const timed = running?.timed
   if (timed?.at === undefined || timed.isUnknown || running?.isMixed || timed.line !== line || (m.says === true && m.mood !== 'idle')) return line
   const time = elapsed(now - timed.at)
@@ -279,7 +292,7 @@ const FRIEND_TTL_MS = 30 * 60 * 1000
 
 // How many of the stored start times are still within their time at `now`: each
 // entry on its own clock, so a younger one keeps counting when an older expires.
-const friendsAt = (stored: RockyMood, now: number) =>
+const friendsAt = (stored: Pick<RockyMood, 'friendStarts'>, now: number) =>
   Array.isArray(stored.friendStarts)
     ? stored.friendStarts.filter(t => typeof t === 'number' && t + FRIEND_TTL_MS > now).length
     : 0
@@ -323,7 +336,7 @@ const poseOf = (m: Shown): HelperMood => {
       return m.atEnd === true ? 'happy' : 'nod'
     case 'idle':
       if (m.rest === 'turn') return 'working run'
-      if (m.rest === 'stopped') return 'stopped'
+      if (m.rest === 'stopped' || m.rest === 'failed') return 'stopped'
       return m.rest === 'done' || m.rest === 'friends' ? 'done' : 'idle'
     case 'worry':
       return m.rest === 'turn' ? 'stumble' : 'worry'
@@ -425,9 +438,11 @@ const held = (m: RockyMood, now: number, rest: RockyMood['rest']): Change | unde
 
 // A call starts to work. A face the assistant set holds while it lasts, and so
 // does a worry: a call that succeeds ends that. The line is for after them, too.
-// A call of the main loop (`isMain`) tells of a turn whose start was missed.
-const workOn = (m: RockyMood, now: number, line: string, work: Work, isMain: boolean, command?: Call): Change | undefined => {
-  const rest = isMain || m.rest === 'turn' ? 'turn' : m.rest === 'friends' ? 'friends' : ''
+// A call of the main loop tells of a turn whose start was missed; that of a friend
+// (`agentId`) does not undo that the turn failed.
+const workOn = (m: RockyMood, now: number, line: string, work: Work, agentId: string | undefined, command?: Call): Change | undefined => {
+  const isKept = m.rest === 'friends' || (m.rest === 'failed' && agentId !== undefined)
+  const rest = (isBusy && !agentId) || m.rest === 'turn' ? 'turn' : isKept ? m.rest : ''
   lastWords = line
   running = command
   if (command?.timed) command.timed.at = now
@@ -500,6 +515,8 @@ const LEGEND = [
   'Stone on his back: finished.',
   'Both hands open and empty: he needs you.',
   'Hands busy: still working.',
+  'Crouched: trouble, his words say what.',
+  'Bubble in colour: Claude waits for you.',
   'The stone shows how much was edited.',
   'A star is a lot, not how good it is.',
 ].join('\n')
@@ -1273,6 +1290,7 @@ type Wait = {
 }
 let wait: Wait | undefined
 const SETTLE_MS = 4000
+let friendEndedAt = Number.NEGATIVE_INFINITY // when the last one was heard to, counted or not
 let settleSoon: ((isShown?: boolean) => void) | undefined // with the `$` of the session's start, as the tickers
 let isSettling = false // that time runs, and he is still shown at work
 
@@ -1287,9 +1305,13 @@ const friendsLine = (stored: unknown, count: number, now: number) => {
   return type === 'friend' ? FRIENDS_WORK : friendLine(type)
 }
 
+// After a turn that was not answered: '' is where a friend's call leaves a stopped one.
+const UNANSWERED: readonly RockyMood['rest'][] = ['stopped', 'failed', '']
 const endWait = async ($: Clocked) => {
-  if (!(await allowed($))) wait = undefined // sent away: what he misses now is not known
-  else if (!isBusy && (await read($, moodAtom)).rest === 'friends') {
+  const rest = (await allowed($)) ? (await read($, moodAtom)).rest : undefined
+  if (rest === undefined) wait = undefined // sent away: what he misses now is not known
+  else if (isIdle && UNANSWERED.includes(rest)) await syncFriends($, () => ({})) // as below
+  else if (!isBusy && rest === 'friends') {
     const isGood = wait?.isGood === true && wait.working.size === 0
     await syncFriends($, () => ({})) // an idle session has none
     await apply($, (m, now) => {
@@ -1358,6 +1380,7 @@ const friendFinished = async ($: Clocked, agentId: string, reason: unknown, answ
   if (wait && isTrouble) wait.isGood = false
   let type: string | undefined
   const before = await syncFriends($, (reg, now) => {
+    friendEndedAt = now
     const known = reg[agentId]
     if (known !== undefined && known.gone !== true) {
       type = known.type
@@ -1566,14 +1589,16 @@ export const register: Register = (on, options) => {
 
   // The helper ends with the session (Claude Code itself often ends it first).
   // After a /clear or a /resume the process goes on, and the pane with it. No
-  // session.start follows a /clear: he is ready again here, and an end of the old
-  // turn that is still to come is late.
+  // session.start follows: he is ready again here, or knows nothing of the session
+  // that was resumed, and an end of the old turn that is still to come is late.
   on('session.end', async ($, e, next) => {
-    if (e.reason === 'clear') {
+    if (e.reason === 'clear' || e.reason === 'resume') {
+      const rest = e.reason === 'clear' ? 'ready' : ''
       mainTurn = ''
-      await apply($, m => ({ mood: 'idle', detail: '', gen: m.gen + 1, rest: 'ready' })).catch(quiet)
+      await apply($, m => ({ mood: 'idle', detail: '', gen: m.gen + 1, rest })).catch(quiet)
+    } else {
+      await stopLive($, true).catch(quiet)
     }
-    if (e.reason !== 'clear' && e.reason !== 'resume') await stopLive($, true).catch(quiet)
     return next(e)
   })
 
@@ -1685,7 +1710,7 @@ export const register: Register = (on, options) => {
     // nor while a friend still works: he waits for the last (see Wait).
     // A working or thinking face ends: a tool in his hand says that Claude is still at it.
     const isAnswered = e.reason === 'answer' && !no
-    const end = { aborted: ['idle', ''], other: ['worry', 'worry: turn failed'] } as const
+    const end = { aborted: ['idle', ''], other: ['worry', TURN_FAILED] } as const
     const [mood, detail] = end[e.reason === 'aborted' ? 'aborted' : 'other']
     const write = async (friends?: Friends) => apply($, (m, now) => {
       if (mainTurn !== undefined && mainTurn !== e.turnId) return undefined
@@ -1695,7 +1720,7 @@ export const register: Register = (on, options) => {
         wait = { working: new Set(working.map(([id]) => id)), isGood: true, last: '' }
       }
       if (isAnswered && !isWaiting) return cheered(m, now)
-      const rest = isWaiting ? 'friends' : 'stopped'
+      const rest = isWaiting ? 'friends' : e.reason === 'answer' || e.reason === 'aborted' ? 'stopped' : 'failed'
       if (m.says === true && m.until > now && (m.mood === 'worry' || m.mood === 'happy')) return held(m, now, rest)
       if (isWaiting) return { mood: 'idle', detail: '', gen: m.gen + 1, rest }
       if (no && (e.reason === 'answer' || e.reason === 'aborted')) return { mood: 'thinking', detail: NOT_THAT, gen: m.gen + 1, ttl: HAPPY_MS, rest }
@@ -1758,7 +1783,7 @@ export const register: Register = (on, options) => {
       void ensureTicker($).catch(quiet)
       await apply($, (m, now) => {
         gen = m.gen
-        return saidNo ? undefined : workOn(m, now, shape.line, work, isBusy && !e.agentId, call.timed && calls.get(id) === call ? call : undefined)
+        return saidNo ? undefined : workOn(m, now, shape.line, work, e.agentId, call.timed && calls.get(id) === call ? call : undefined)
       })
     })().catch(quiet)
 
@@ -1939,7 +1964,8 @@ export const register: Register = (on, options) => {
     const m = shownMood(stored, frame.now, stored.rest === 'friends' ? await read($, friendsAtom) : undefined)
     const line = lineAt(m, frame.now)
     // The colour of Claude Code's own permission prompts, for frame and words; the words say it too.
-    const tint = m.mood === 'waiting' ? { color: 'permission' as const } : {}
+    const isYours = m.mood === 'waiting' || yourTurn(m, frame.now) !== ''
+    const look = isYours ? { color: 'permission' as const } : { dimColor: m.mood === 'idle' }
 
     // Blank rows above center the bubble and the figure in a pane that is taller.
     const spacer = (rows: number) =>
@@ -1955,7 +1981,7 @@ export const register: Register = (on, options) => {
         // The bubble below and the helper get their mood from this one draw.
         const cell = await read($, { plugin: 'engine', key: 'cellPixels' }).catch(() => undefined)
         const pose = poseOf(m)
-        const change = `${pose} ${lineFor(m)}` // what is seen, but for the time, so that nothing else wakes the helper
+        const change = `${pose} ${lineFor(m, frame.now)}` // what is seen, but for the time, so that nothing else wakes the helper
         // The person may have closed the pane during this draw, or a newer draw took its place.
         if (!closed && !next.signal.aborted) wantLive({ mood: pose, change, size: pictureSize(box, cell) })
       }
@@ -1966,7 +1992,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column">
           {spacer(3 + box.rows)}
           {bubble(line, columns, margin + Math.floor(box.columns / 2)).map((row, i) => (
-            <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'} {...tint}>{row}</Text>
+            <Text key={`b${i}`} mono wrap="truncate" {...look}>{row}</Text>
           ))}
           <Box marginLeft={margin}>
             <Image key={IMAGE_KEY} source={source} columns={box.columns} rows={box.rows} alt={line} />
@@ -1982,7 +2008,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         {spacer(BLOCK_ROWS)}
         {bubble(line, columns, center).map((row, i) => (
-          <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'} {...tint}>{row}</Text>
+          <Text key={`b${i}`} mono wrap="truncate" {...look}>{row}</Text>
         ))}
         {art.map((row, i) => (
           <Text key={`a${i}`} mono wrap="truncate">{row || ' '}</Text>

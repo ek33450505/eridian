@@ -499,7 +499,7 @@ test('every mood and frame draws the same height, exactly 20 columns wide', asyn
     }
   }
 
-  await sample('idle', /ready ready/)
+  await sample('idle', /ready: ask me/)
   await $.turn.start({ text: 'go', turnId: 't1' })
   await sample('thinking', /hmm hmm hmm/)
   await $.tool.call({ tool: 'Bash', command: 'ls' })
@@ -713,7 +713,7 @@ test("the terminal draws the picture from a file, keyed rocky, with the mood's f
   const idle = await mountTerminal($)
   const image = await idle.find({ type: 'Image', key: 'rocky' })
   // 24 x 10 cells, the picture's 240 x 210 at about 2:1 cells
-  expect(image?.props).toMatchObject({ key: 'rocky', columns: 24, rows: 10, alt: 'ready ready' })
+  expect(image?.props).toMatchObject({ key: 'rocky', columns: 24, rows: 10, alt: 'ready: ask me' })
   const source = image?.props.source as { file: string; format: string }
   expect(source.format).toBe('png')
   expect(source.file.startsWith('/')).toBe(true) // absolute: the plugin's root
@@ -2458,7 +2458,7 @@ for (const [what, play] of [
     expect(await bubbleSays($)).toBe(NOT_THAT)
     await says($, 'idle')
     await d.clock.advance(4500)
-    expect(await bubbleSays($)).toMatch(what.includes('reports') ? /^stopped: your turn$/ : /^friends: 1 working$/)
+    expect(await bubbleSays($)).toBe('stopped: your turn') // idle for 4 s: no agent runs
     await d.ends('beside')
   })
 }
@@ -2504,6 +2504,8 @@ test('a turn that broke after a no is trouble', async ($, on) => {
   await says($, 'busy')
   await ends($, 'error')
   expect(await bubbleSays($)).toBe('worry: turn failed')
+  await says($, 'idle')
+  expect(await bubbleSays($)).toBe('failed: your turn')
 })
 
 test('a face the assistant set after a no runs out into stopped', async ($, on) => {
@@ -3015,7 +3017,7 @@ const colours = async ($: Engine, surface: string) => {
 }
 
 for (const surface of surfaces) {
-  test(`only a question has the colour of a permission prompt (${surface})`, async ($, on) => {
+  test(`a question has the colour of a permission prompt, work and its trouble have not (${surface})`, async ($, on) => {
     const d = await dialogs($, on)
     const none = [undefined, undefined, undefined]
     const lit = ['permission', 'permission', 'permission']
@@ -3030,6 +3032,40 @@ for (const surface of surfaces) {
     await d.ends('ls', FAILED)
     expect(await bubbleSays($)).toBe('worry: Bash failed')
     expect(await colours($, surface)).toEqual(none)
+  })
+
+  for (const [reason, claim, plain] of [
+    ['aborted', 'stopped: your turn', 'stopped stopped'],
+    ['error', 'failed: your turn', 'worry: turn failed'],
+  ] as const) {
+    test(`"${claim}" has that colour too, and is not dim; "${plain}" has not (${surface})`, { timeoutMs: 20_000 }, async ($, on) => {
+      const d = await dialogs($, on)
+      const none = [undefined, undefined, undefined]
+      const lit = ['permission', 'permission', 'permission']
+      await says($, 'busy')
+      await ends($, reason)
+      for (const ms of [0, 21_000]) {
+        await d.clock.advance(ms)
+        await says($, 'busy')
+        expect(await bubbleSays($)).toBe(plain)
+        expect(await colours($, surface)).toEqual(none)
+        await says($, 'idle')
+        expect(await bubbleSays($)).toBe(claim)
+        expect(await colours($, surface)).toEqual(lit)
+        expect(await isCalm($)).toBe(false)
+      }
+      await $.turn.start({ text: 'more', turnId: 't2' })
+      expect(await colours($, surface)).toEqual(none)
+      await ends($, 'answer', 't2')
+      expect(await bubbleSays($)).toBe('done done done')
+      expect(await colours($, surface)).toEqual(none)
+    })
+  }
+
+  test(`ready has no colour (${surface})`, async ($, on) => {
+    await dialogs($, on, false)
+    expect(await bubbleSays($)).toBe('ready: ask me')
+    expect(await colours($, surface)).toEqual([undefined, undefined, undefined])
   })
 }
 
@@ -3405,7 +3441,7 @@ const calls = (tool: string) => async (_: Engine, d: Dialogs) => {
 }
 
 const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] = [
-  ['ready ready', async () => {}, false],
+  ['ready: ask me', async () => {}, false],
   ['...', async ($, d) => {
     await d.starts('ls', 'Bash', 'a7')
     await d.clock.advance(21_000)
@@ -3414,7 +3450,15 @@ const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] =
   ['good good good', $ => setFace($, 'happy', '')],
   ['done done done', $ => ends($)],
   ['stopped: your turn', $ => ends($, 'aborted')],
-  ['worry: turn failed', $ => ends($, 'error')],
+  ['stopped stopped', async $ => {
+    await says($, 'busy')
+    await ends($, 'aborted')
+  }],
+  ['failed: your turn', $ => ends($, 'error')],
+  ['worry: turn failed', async $ => {
+    await says($, 'busy')
+    await ends($, 'error')
+  }],
   ['need you, question?', $ => says($, 'waiting', 'input needed')],
   ['need you: yes, no?', $ => says($, 'waiting', 'permission prompt')],
   ['okay: you said no', async ($, d) => {
@@ -3809,14 +3853,16 @@ test('a friend that comes while he waits is waited for too', async ($, on) => {
 for (const reason of ['aborted', 'refusal']) {
   test(`a turn that ended by ${reason} is not done when its friend is`, { timeoutMs: 20_000 }, async ($, on) => {
     const d = await dialogs($, on)
+    await says($, 'busy')
     await spawn($, 'planner', true)
     await friendsDone()
     await ends($, reason)
     await d.clock.advance(21_000)
     expect(await bubbleSays($)).toBe('friends: 1 working')
     await finish($, 'a1')
+    await says($, 'idle')
     await d.clock.advance(5000)
-    expect(await bubbleSays($)).toBe('stopped: your turn')
+    expect(await bubbleSays($)).toBe(reason === 'aborted' ? 'stopped: your turn' : 'failed: your turn')
   })
 }
 
@@ -4053,26 +4099,240 @@ test('the wait: nor does the real end of a friend after that', LONG, async ($, o
 })
 
 for (const reason of ['refusal', 'error']) {
-  test(`a turn that ended by ${reason} is trouble, then stopped`, async ($, on) => {
+  test(`a turn that ended by ${reason} has failed, at once and until the next prompt`, { timeoutMs: 20_000 }, async ($, on) => {
     const d = await dialogs($, on)
     await ends($, reason)
-    expect(await bubbleSays($)).toBe('worry: turn failed')
+    expect(await bubbleSays($)).toBe('failed: your turn')
     await d.clock.advance(19_000)
-    expect(await bubbleSays($)).toBe('worry: turn failed')
-    await d.clock.advance(2000)
-    expect(await bubbleSays($)).toBe('stopped: your turn')
+    expect(await bubbleSays($)).toBe('failed: your turn')
+    await d.clock.advance(121_000) // the worried face is long over
+    expect(await bubbleSays($)).toBe('failed: your turn')
+    await $.turn.start({ text: 'more', turnId: 't2' })
+    expect(await bubbleSays($)).toBe('hmm hmm hmm')
+    await ends($, 'answer', 't2')
+    expect(await bubbleSays($)).toBe('done done done')
+    await d.clock.advance(4500)
+    expect(await bubbleSays($)).toBe('done done done')
   })
 }
 
+test('failed: he says "your turn" only while the session is idle', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await says($, 'busy')
+  await ends($, 'error')
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+  await says($, 'idle')
+  expect(await bubbleSays($)).toBe('failed: your turn')
+  await says($, 'busy')
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+  await says($, 'idle')
+  expect(await bubbleSays($)).toBe('failed: your turn')
+})
+
+// One pane that stays open: its words and their colour.
+const openPane = async ($: Engine) => {
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+  const row = async () => {
+    const said = (await ui.findAll({ type: 'Text' })).find(one => /\| /.test(String(one.text)))
+    return [String(said?.text).replace(/^[\s|]+|[\s|]+$/g, ''), said?.props.color]
+  }
+  return { ui, row }
+}
+
+// Claude may start a turn by itself for the result of a friend: then it is not the person's.
+for (const [reason, claim, plain] of [
+  ['aborted', 'stopped: your turn', 'stopped stopped'],
+  ['error', 'failed: your turn', 'worry: turn failed'],
+] as const) {
+  test(`"${claim}" waits 4 s after the last friend, and the open pane follows`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on)
+    const { ui, row } = await openPane($)
+    await says($, 'busy')
+    await spawn($, 'planner', true)
+    await spawn($, 'Explore', true)
+    await friendsDone()
+    await ends($, reason)
+    await d.clock.advance(21_000)
+    expect(await row()).toEqual(['friends: 2 working', undefined])
+    await finish($, 'a1')
+    await friendsDone()
+    await d.clock.advance(3000)
+    await finish($, 'a2')
+    await friendsDone()
+    await says($, 'idle')
+    await d.clock.advance(500)
+    expect(await row()).toEqual([plain, undefined])
+    await d.clock.advance(3000)
+    expect(await row()).toEqual([plain, undefined])
+    await d.clock.advance(1000)
+    expect(await row()).toEqual([claim, 'permission'])
+    await ui.unmount()
+  })
+
+  test(`"${claim}": not before the turn that Claude starts for a friend's result`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on)
+    await says($, 'busy')
+    await spawn($, 'planner', true)
+    await friendsDone()
+    await ends($, reason)
+    await d.clock.advance(21_000)
+    await finish($, 'a1')
+    await friendsDone()
+    await says($, 'idle')
+    expect(await bubbleSays($)).toBe(plain)
+    expect(await colours($, 'terminal')).toEqual([undefined, undefined, undefined])
+    await d.clock.advance(1000)
+    expect(await bubbleSays($)).toBe(plain)
+    await says($, 'busy')
+    await $.turn.start({ text: '', turnId: 't2' })
+    await d.clock.advance(6000)
+    expect(await bubbleSays($)).toBe('hmm hmm hmm')
+  })
+
+  test(`"${claim}": a friend whose end was never heard does not count once the session is idle for 4 s`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on)
+    await says($, 'busy')
+    await spawn($, 'planner', true)
+    await friendsDone()
+    await ends($, reason)
+    await d.clock.advance(60_000)
+    expect(await bubbleSays($)).toBe('friends: 1 working') // busy: it may well run
+    await says($, 'idle')
+    await d.clock.advance(3000)
+    expect(await bubbleSays($)).toBe('friends: 1 working')
+    await d.clock.advance(1500)
+    expect(await bubbleSays($)).toBe(claim)
+    expect(await colours($, 'terminal')).toEqual(['permission', 'permission', 'permission'])
+  })
+
+  test(`"${claim}" waits 4 s after a friend, too, that had left the count`, LONG, async ($, on) => {
+    canClose(on)
+    const d = await dialogs($, on)
+    await says($, 'busy')
+    await spawn($, 'planner', true)
+    await friendsDone()
+    await ends($, reason)
+    await halfAnHour($, d)
+    await $.command.run({ command: 'rocky', args: '' } as never)
+    await d.clock.advance(1000)
+    expect(await bubbleSays($)).toBe(plain) // counted no more
+    await finish($, 'a1')
+    await friendsDone()
+    await says($, 'idle')
+    for (const ms of [0, 3000]) {
+      await d.clock.advance(ms)
+      expect(await bubbleSays($)).toBe(plain)
+      expect(await colours($, 'terminal')).toEqual([undefined, undefined, undefined])
+    }
+    await d.clock.advance(1500)
+    expect(await bubbleSays($)).toBe(claim)
+    expect(await colours($, 'terminal')).toEqual(['permission', 'permission', 'permission'])
+  })
+
+  test(`"${claim}": an open pane follows the state of the session alone, both ways`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on)
+    const { ui, row } = await openPane($)
+    await says($, 'busy')
+    await ends($, reason)
+    for (const ms of [500, 21_000]) { // the worried face, then the settled one
+      await d.clock.advance(ms)
+      expect(await row()).toEqual([plain, undefined])
+      await says($, 'idle')
+      await d.clock.advance(500)
+      expect(await row()).toEqual([claim, 'permission'])
+      await says($, 'busy')
+      await d.clock.advance(500)
+      expect(await row()).toEqual([plain, undefined])
+    }
+    await ui.unmount()
+  })
+}
+
+test('stopped, and a friend that made a call and whose end was never heard: nothing is claimed, nor counted', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await says($, 'busy')
+  await spawn($, 'planner', true)
+  await friendsDone()
+  await ends($, 'aborted')
+  await d.starts('pwd', 'Bash', 'a1')
+  await d.ends('pwd')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('friends: 1 working')
+  await says($, 'idle')
+  await d.clock.advance(4500)
+  expect(await bubbleSays($)).toBe('...')
+})
+
+test('failed: a call of a friend that worked on does not hide it', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await says($, 'busy')
+  await spawn($)
+  await friendsDone()
+  await ends($, 'error')
+  await d.starts('ls', 'Bash', 'a1')
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+  await d.ends('ls')
+  await d.clock.advance(21_000)
+  await d.starts('pwd', 'Bash', 'a1')
+  expect(await bubbleSays($)).toBe('run run: pwd')
+  await d.ends('pwd')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('friends: 1 working')
+  await finish($, 'a1')
+  await friendsDone()
+  await says($, 'idle')
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+  await d.clock.advance(4500)
+  expect(await bubbleSays($)).toBe('failed: your turn')
+})
+
+for (const status of ['busy', 'idle'] as const) {
+  test(`failed: a turn whose start was missed ends it (the session was last told ${status})`, { timeoutMs: 20_000 }, async ($, on) => {
+    const d = await dialogs($, on)
+    await ends($, 'error')
+    await d.clock.advance(21_000)
+    await says($, status)
+    await d.starts('ls')
+    expect(await bubbleSays($)).toBe('run run: ls')
+    await d.ends('ls')
+    await says($, 'idle')
+    await d.clock.advance(21_000)
+    expect(await bubbleSays($)).toBe('...')
+  })
+}
+
+test('failed: another worry after it has its own words, and no colour', { timeoutMs: 20_000 }, async ($, on) => {
+  const d = await dialogs($, on)
+  await ends($, 'error')
+  await d.clock.advance(21_000)
+  await d.starts('ls', 'Bash', 'a7')
+  await d.ends('ls', FAILED)
+  expect(await bubbleSays($)).toBe('worry: Bash failed')
+  expect(await colours($, 'terminal')).toEqual([undefined, undefined, undefined])
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('failed: your turn')
+})
+
+test('failed: a face the assistant set keeps its own words', async ($, on) => {
+  await dialogs($, on)
+  await setFace($, 'worry', 'worry: turn failed')
+  await settle()
+  await ends($, 'error')
+  expect(await bubbleSays($)).toBe('worry: turn failed')
+  expect(await colours($, 'terminal')).toEqual([undefined, undefined, undefined])
+})
+
 for (const reason of ['aborted', 'error']) {
-  test(`a face the assistant set holds through a turn that ended by ${reason}, and runs out into stopped`, async ($, on) => {
+  test(`a face the assistant set holds through a turn that ended by ${reason}, and runs out into its words`, async ($, on) => {
     const d = await dialogs($, on)
     await setFace($, 'worry', 'review blocks')
     await settle()
     await ends($, reason)
     expect(await bubbleSays($)).toBe('review blocks')
     await d.clock.advance(31_000)
-    expect(await bubbleSays($)).toBe('stopped: your turn')
+    expect(await bubbleSays($)).toBe(reason === 'error' ? 'failed: your turn' : 'stopped: your turn')
   })
 }
 
@@ -4090,7 +4350,7 @@ test('a face the assistant set at the end of a turn runs out into done', async (
 
 test('before any turn he is ready', async ($, on) => {
   await dialogs($, on, false)
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 for (const [tool, said] of [
@@ -4112,7 +4372,7 @@ test('a mood stored by an older version still loads', async ($, on) => {
   const { work, atEnd, ...old } = MOOD6({ mood: 'working', detail: 'x', until: 1e12, waiting: true, rest: 'turn' }).value
   seeded(on, { mood: { shape: 'mood-8', value: old } })
   engine(on)
-  expect(await bubbleSays($)).toBe('ready ready') // declined: he starts afresh
+  expect(await bubbleSays($)).toBe('ready: ask me') // declined: he starts afresh
   await $.turn.start({ text: 'go', turnId: 't1' })
   expect(await bubbleSays($)).toBe('hmm hmm hmm')
 })
@@ -4182,7 +4442,7 @@ const finish = ($: Engine, agentId: string, answer = 'done', reason = 'answer') 
 test('spawns count up and finishes count down, then Rocky is himself again', async ($, on) => {
   friendsWorld(on)
   await $.session.start(SESSION)
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 
   await spawn($)
   await settle()
@@ -4198,7 +4458,7 @@ test('spawns count up and finishes count down, then Rocky is himself again', asy
   await finish($, 'a1')
   await finish($, 'a3')
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 test('a background agent is counted the same way (its own turn.complete ends it)', async ($, on) => {
@@ -4225,7 +4485,7 @@ test('a refused spawn is not a friend', async ($, on) => {
   await $.session.start(SESSION)
   await spawn($)
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 test('an agent that was never seen is not an end', async ($, on) => {
@@ -4245,7 +4505,7 @@ test('a new session starts with no friends', async ($, on) => {
   await settle()
   expect(await bubbleSays($)).toBe('friends: 2 working')
   await $.session.start(SESSION)
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 const REPORTS: [string, string, string, number | undefined][] = [
@@ -4271,7 +4531,7 @@ for (const [name, report, line, ttl] of REPORTS) {
       await clock.advance(ttl - 1000)
       expect(await bubbleSays($)).toBe(line)
       await clock.advance(2000)
-      expect(await bubbleSays($)).toBe('ready ready')
+      expect(await bubbleSays($)).toBe('ready: ask me')
     }
   })
 }
@@ -4294,7 +4554,7 @@ test('an agent that was aborted or errored has no status mood', async ($, on) =>
   await spawn($)
   await finish($, 'a1', 'Status: BLOCKED', 'aborted')
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 test('a report with no status is just the end of a friend', async ($, on) => {
@@ -4303,7 +4563,7 @@ test('a report with no status is just the end of a friend', async ($, on) => {
   await spawn($)
   await finish($, 'a1', 'All finished, nothing to report.')
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 const cut = (name: string, room: number) => (name.length > room ? `${name.slice(0, room - 1)}…` : name)
@@ -4610,7 +4870,7 @@ test('a teammate is not a friend', async ($, on) => {
   await $.session.start(SESSION)
   await $.agent.spawn({ prompt: 'p', subagentType: 'teammate', description: 'd', isTeammate: true } as never)
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 test('a throwing hook beneath the spawn runs once, and the hook does not run it again', async ($, on) => {
@@ -4627,7 +4887,7 @@ test('a throwing hook beneath the spawn runs once, and the hook does not run it 
   await settle()
 
   expect(ran).toBe(1)
-  expect(await bubbleSays($)).toBe('ready ready') // and nothing was counted
+  expect(await bubbleSays($)).toBe('ready: ask me') // and nothing was counted
 })
 
 test('an end seen before its start leaves no friend', async ($, on) => {
@@ -4636,7 +4896,7 @@ test('an end seen before its start leaves no friend', async ($, on) => {
   await finish($, 'a1', 'Status: DONE') // the end arrives first
   await spawn($) // then the start, for the same agent
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 test('an end seen first does not keep a later, different agent away', async ($, on) => {
@@ -4672,11 +4932,11 @@ for (const [what, cwd, counted] of [
     await $.session.start(SESSION)
     await $.agent.spawn({ prompt: 'p', subagentType: 'code-reviewer', description: 'd', ...(cwd === undefined ? {} : { cwd }) } as never)
     await settle()
-    expect(await bubbleSays($)).toBe(counted ? 'friends: 1 working' : 'ready ready')
+    expect(await bubbleSays($)).toBe(counted ? 'friends: 1 working' : 'ready: ask me')
     // and its end gives no mood when it was not counted
     await finish($, 'a1', 'Status: BLOCKED')
     await settle()
-    expect(await bubbleSays($)).toBe(counted ? 'worry: code-… stuck' : 'ready ready')
+    expect(await bubbleSays($)).toBe(counted ? 'worry: code-… stuck' : 'ready: ask me')
   })
 }
 
@@ -4711,7 +4971,7 @@ test('a reset cannot land between a sync\'s two writes', async ($, on) => {
   await restart
   await settle()
 
-  expect(await bubbleSays($)).toBe('ready ready') // no friend left over from before the reset
+  expect(await bubbleSays($)).toBe('ready: ask me') // no friend left over from before the reset
 })
 
 test('the guard is asked again before the second write of a sync', async ($, on) => {
@@ -4914,7 +5174,7 @@ for (const [mood, ttl] of [['happy', 6000], ['worry', 30000], ['thinking', 60000
     await clock.advance(ttl - 1500)
     expect(await bubbleSays($)).toBe('a face')
     await clock.advance(3000)
-    expect(await bubbleSays($)).toBe('ready ready')
+    expect(await bubbleSays($)).toBe('ready: ask me')
   })
 }
 
@@ -4927,7 +5187,7 @@ test('the idle face is at once', async ($, on) => {
   await clock.advance(6000)
   await setFace($, 'idle', 'down down')
   await settle()
-  expect(await bubbleSays($)).toBe('ready ready')
+  expect(await bubbleSays($)).toBe('ready: ask me')
 })
 
 const BAD_INPUT: [string, unknown, unknown][] = [
@@ -5171,7 +5431,7 @@ test('a line reaches an open pane at once, and stays its six seconds', async ($,
   await $.session.start(SESSION)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   const says = async (line: RegExp) => Boolean(await ui.find({ type: 'Text', text: line }))
-  expect(await says(/ready ready/)).toBe(true)
+  expect(await says(/ready: ask me/)).toBe(true)
 
   await setFace($, 'happy', 'build done done wait go')
   await settle()
@@ -5179,7 +5439,7 @@ test('a line reaches an open pane at once, and stays its six seconds', async ($,
   await clock.advance(5500)
   expect(await says(/\| build done done wait go \|/)).toBe(true)
   await clock.advance(1000)
-  expect(await says(/ready ready/)).toBe(true)
+  expect(await says(/ready: ask me/)).toBe(true)
   await ui.unmount()
 })
 

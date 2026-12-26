@@ -1189,14 +1189,15 @@ test('a no and then Escape: the thinking face first, then stopped', { timeoutMs:
   expect(await says(/stopped: your turn/)).toBe(true)
 })
 
-test('a turn that failed: worry first, then stopped, until the next prompt', { timeoutMs: 20_000 }, async ($, on) => {
+test('a turn that failed: the worried body settles, the words stay until the next prompt', { timeoutMs: 20_000 }, async ($, on) => {
   const { seen, told, pass, says } = await posing($, on)
   await ends($, 'error')
   expect(await told()).toEqual(['worry'])
   await idles($, seen)
+  expect(await says(/failed: your turn/)).toBe(true)
   await pass(21_000)
   expect(await told()).toEqual(['stopped'])
-  expect(await says(/stopped: your turn/)).toBe(true)
+  expect(await says(/failed: your turn/)).toBe(true)
   await $.turn.start({ text: 'more', turnId: 't2' })
   expect(await told()).toEqual(['thinking'])
 })
@@ -1271,56 +1272,63 @@ test('a stumble in a turn whose end was missed is a worry once the session is id
   expect((await told()).slice(-1)).toEqual(['worry'])
 })
 
-test('where the state of the session is not known, he does not say whose turn it is', async ($, on) => {
-  const { seen, says, told } = await posing($, on)
-  seen.info = async () => undefined
-  await ends($, 'aborted')
-  await $.command.run({ command: 'rocky', args: '' } as never) // asks for the state
-  await told()
-  expect(await says(/stopped stopped/)).toBe(true)
-})
+for (const [reason, words] of [['aborted', /stopped stopped/], ['error', /worry: turn failed/]] as const) {
+  test(`where the state of the session is not known, he does not say whose turn it is (${reason})`, async ($, on) => {
+    const { seen, says, told } = await posing($, on)
+    seen.info = async () => undefined
+    await ends($, reason)
+    await $.command.run({ command: 'rocky', args: '' } as never) // asks for the state
+    await told()
+    expect(await says(words)).toBe(true)
+  })
+}
 
 const swaps = ($: Engine, reason: string) => $.session.end({ reason, sessionId: 's1', resume: 's1' } as never)
 
-for (const [reason, pose] of [['answer', 'done'], ['aborted', 'stopped']] as const) {
-  test(`a /clear after a turn that ended by ${reason} starts afresh; a /resume does not`, { timeoutMs: 20_000 }, async ($, on) => {
+for (const [reason, pose] of [['answer', 'done'], ['aborted', 'stopped'], ['error', 'worry']] as const) {
+  test(`a /clear after a turn that ended by ${reason} starts afresh; after a /resume nothing is claimed`, { timeoutMs: 20_000 }, async ($, on) => {
     const { told, pass, says } = await posing($, on)
     await ends($, reason)
     await pass(5000)
     expect((await told()).slice(-1)).toEqual([pose])
     await swaps($, 'resume')
-    expect(await told()).toEqual([])
-    await swaps($, 'clear')
     expect(await told()).toEqual(['idle'])
-    expect(await says(/ready ready/)).toBe(true)
+    expect(await says(/\.\.\./)).toBe(true)
+    await swaps($, 'clear')
+    expect(await told()).toEqual([])
+    expect(await says(/ready: ask me/)).toBe(true)
   })
 }
 
-test('the end of a turn that a /clear cut comes late, and changes nothing; the next turn counts', async ($, on) => {
-  const { told, says } = await posing($, on)
-  await call($, 'Edit', { file_path: 'a.ts' })
-  await told()
-  await swaps($, 'clear')
-  expect(await told()).toEqual(['idle'])
-  await ends($, 'aborted')
-  expect(await told()).toEqual([])
-  expect(await says(/ready ready/)).toBe(true)
-  await $.turn.start({ text: 'more', turnId: 't1' })
-  expect(await told()).toEqual(['thinking'])
-  await ends($)
-  expect(await told()).toEqual(['happy'])
-})
+for (const [reason, words] of [['clear', /ready: ask me/], ['resume', /\.\.\./]] as const) {
+  test(`the end of a turn that a /${reason} cut comes late, and changes nothing; the next turn counts`, async ($, on) => {
+    const { told, says } = await posing($, on)
+    await call($, 'Edit', { file_path: 'a.ts' })
+    await told()
+    await swaps($, reason)
+    expect(await told()).toEqual(['idle'])
+    await ends($, 'aborted')
+    expect(await told()).toEqual([])
+    expect(await says(words)).toBe(true)
+    await $.turn.start({ text: 'more', turnId: 't1' })
+    expect(await told()).toEqual(['thinking'])
+    await ends($)
+    expect(await told()).toEqual(['happy'])
+  })
+}
 
 // What a reload finds in the store.
 for (const [rest, mood, pose, words, until = 0] of [
   ['turn', 'idle', 'working run', /hmm hmm hmm/],
-  ['ready', 'idle', 'idle', /ready ready/],
+  ['ready', 'idle', 'idle', /ready: ask me/],
   ['', 'idle', 'idle', /\.\.\./],
   ['nobody knows', 'idle', 'idle', /\.\.\./],
   ['done', 'idle', 'done', /done done done/],
   ['friends', 'idle', 'done', /done done done/],
   ['stopped', 'idle', 'stopped', /stopped: your turn/],
   ['stopped', 'worry', 'stopped', /stopped: your turn/], // its time has run out
+  ['failed', 'idle', 'stopped', /failed: your turn/],
+  ['failed', 'worry', 'worry', /worry worry worry/, 1e15],
   ['turn', 'worry', 'stumble', /worry worry worry/, 1e15],
   ['stopped', 'worry', 'worry', /worry worry worry/, 1e15],
   ['done', 'worry', 'worry', /worry worry worry/, 1e15],
@@ -2190,6 +2198,8 @@ const LEGEND = [
   'Stone on his back: finished.',
   'Both hands open and empty: he needs you.',
   'Hands busy: still working.',
+  'Crouched: trouble, his words say what.',
+  'Bubble in colour: Claude waits for you.',
   'The stone shows how much was edited.',
   'A star is a lot, not how good it is.',
 ].join('\n')
@@ -2218,7 +2228,7 @@ const almost = async ($: Engine, seen: ReturnType<typeof setUp>) => {
 
 test('the legend is short, and plain', () => {
   const lines = LEGEND.split('\n')
-  expect(lines.length).toBeLessThanOrEqual(5)
+  expect(lines.length).toBeLessThanOrEqual(7)
   for (const line of lines) expect(line).toMatch(/^[A-Z][A-Za-z ,:]{1,38}\.$/)
 })
 
