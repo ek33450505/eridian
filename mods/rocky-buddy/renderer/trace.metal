@@ -188,6 +188,9 @@ static float3 stoneAlbedo(float3 texel, const device Instance &stone, float4 mas
     float3 copper = mix(freshCopperColor, oldCopperColor, crust * (0.55 + 0.45 * dust));
     albedo = mix(albedo, copper * (0.40 + luminance * 2.8), 0.85 * crust);
     albedo *= mix(1.0, 0.13, crack);
+  } else {
+    // Loose stones have no stains. On them this mask tells where the stone is freshly cut, which is paler.
+    albedo = mix(albedo, albedo * 2.1 + 0.03, masks.y);
   }
   return clamp(albedo, 0.0, 0.85);
 }
@@ -238,7 +241,8 @@ static Surface surfaceAt(
   surface.roughness = max(0.25f, texel.a * texel.a);
 
   surface.normal = normal;
-  bump.xy *= 1.25;
+  // The chisel leaves a fresh cut smoother than the weathered skin.
+  bump.xy *= stone.isGraded ? 1.25 : 1.25 - 0.75 * masks.y;
   if (abs(uvArea) > 1e-12) {
     float3 tangent = (edge1 * du2.y - edge2 * du1.y) / uvArea;
     tangent = normalize(tangent - normal * dot(normal, tangent));

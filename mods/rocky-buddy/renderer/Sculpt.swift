@@ -68,7 +68,7 @@ struct ScanMesh: Hashable {
   static let smallRock = ScanMesh(scan: "rock_07")
 }
 
-/// Every stone, in `MeshSlot` order.
+/// Every stone up to the hammer stone, in `MeshSlot` order. `carveStages` makes the others.
 private let recipes: [Recipe] = {
   var list = [
     Recipe(
@@ -142,7 +142,7 @@ private let recipes: [Recipe] = {
   return list
 }()
 
-/// Half the width, height and depth of every stone, in `MeshSlot` order.
+/// Half the width, height and depth of every stone up to the hammer stone, in `MeshSlot` order.
 let stoneHalfSizes = recipes.map(\.halfSize)
 
 /// The flat sides the shell is cut to, in its own coordinates: a point is inside where its dot product with every
@@ -157,12 +157,15 @@ func sculptStones(from scans: ScanLibrary) throws -> [Stone] {
   // Loading fills the library's cache, so it stays on one thread; the sculpting itself does not.
   let sources = try recipes.map { try scans.mesh($0.scan) }
   var stones = [Stone?](repeating: nil, count: recipes.count)
+  var stages: [Mesh] = []
   stones.withUnsafeMutableBufferPointer { buffer in
     nonisolated(unsafe) let buffer = buffer
+    nonisolated(unsafe) var block: Mesh?
     DispatchQueue.concurrentPerform(iterations: recipes.count) { slot in
       let recipe = recipes[slot]
       let fitted = fit(sources[slot], recipe)
       let carved = carve(fitted, halfSize: recipe.halfSize, recipe.carving)
+      if slot == MeshSlot.workStone { block = carved }
       buffer[slot] = Stone(
         mesh: simplify(carved, to: recipe.triangleBudget),
         scan: recipe.scan.scan,
@@ -171,8 +174,15 @@ func sculptStones(from scans: ScanLibrary) throws -> [Stone] {
           ? Vec3(0.080, 0.084, 0.092)
           : slot == MeshSlot.hammerStone ? Vec3(0.125, 0.128, 0.135) : rockyColor)
     }
+    stages = carveStages(of: block!, triangleBudget: 9_000)
   }
+  let workStone = stones[MeshSlot.workStone]!
   return stones.compactMap { $0 }
+    + stages.map {
+      var stone = workStone
+      stone.mesh = $0
+      return stone
+    }
 }
 
 // MARK: - Fitting
@@ -494,7 +504,7 @@ func weldGroups(_ positions: [Vec3]) -> (groups: [Int], count: Int) {
 }
 
 /// Splits every triangle in four.
-private func subdivide(_ source: Mesh) -> Mesh {
+func subdivide(_ source: Mesh) -> Mesh {
   var mesh = source
   var midpoints: [UInt64: UInt32] = [:]
   midpoints.reserveCapacity(source.indices.count)
@@ -504,6 +514,7 @@ private func subdivide(_ source: Mesh) -> Mesh {
     let new = UInt32(mesh.positions.count)
     mesh.positions.append((mesh.positions[Int(a)] + mesh.positions[Int(b)]) / 2)
     mesh.uvs.append((mesh.uvs[Int(a)] + mesh.uvs[Int(b)]) / 2)
+    if !source.masks.isEmpty { mesh.masks.append((mesh.masks[Int(a)] + mesh.masks[Int(b)]) / 2) }
     midpoints[key] = new
     return new
   }
@@ -544,7 +555,7 @@ private func relax(_ source: Mesh, rounds: Int) -> Mesh {
 }
 
 /// Area-weighted vertex normals that are smooth across seams and always point outward.
-private func weldedNormals(_ mesh: Mesh) -> [Vec3] {
+func weldedNormals(_ mesh: Mesh) -> [Vec3] {
   let (groups, groupCount) = weldGroups(mesh.positions)
   var sums = [Vec3](repeating: .zero, count: groupCount)
   var volume: Float = 0

@@ -19,6 +19,7 @@ private let usage = """
                             [--width 384] [--height 340] [--fps 30]
          rocky-renderer still --assets <rocky.bin> --shader <trace.metal> --out <file.png>
                             [--width 384] [--height 340] [--samples 64] [--script "idle:0.5"] [--bg 262626]
+                            [--stone 0 | --held 0]
          rocky-renderer bake --scans <dir> --out <rocky.bin>
          rocky-renderer rig [--smooth]
   """
@@ -67,11 +68,15 @@ private func runCommandLine(_ arguments: [String]) throws {
         fps: options.number("fps", in: RunOptions.fpsRange, default: 30)))
   case "still":
     let options = try Options(
-      rest, allowed: ["assets", "shader", "out", "width", "height", "samples", "script", "bg"])
+      rest, allowed: ["assets", "shader", "out", "width", "height", "samples", "script", "bg", "stone", "held"])
     let background = options.text("bg", default: "262626")
     guard background.count == 6, let color = UInt32(background, radix: 16) else {
       throw RendererError("--bg must be six hex digits")
     }
+    let stages = 0...MeshSlot.lastStage
+    let held = try options.number("held", in: stages, default: -1)
+    let stage = try options.number("stone", in: stages, default: -1)
+    guard held < 0 || stage < 0 else { throw RendererError("--stone and --held exclude each other") }
     try still(
       StillOptions(
         assets: options.text("assets"), shader: options.text("shader"), output: options.text("out"),
@@ -79,7 +84,8 @@ private func runCommandLine(_ arguments: [String]) throws {
         height: options.number("height", in: 64...2048, default: 340),
         samples: options.number("samples", in: 1...1024, default: 64),
         shots: StillOptions.parseScript(options.text("script", default: "idle:0.5")),
-        background: [16, 8, 0].map { Float((color >> $0) & 255) }))
+        background: [16, 8, 0].map { Float((color >> $0) & 255) },
+        stage: held < 0 && stage < 0 ? nil : max(held, stage), isHeld: held >= 0))
   case "bake":
     let options = try Options(rest, allowed: ["scans", "out"])
     try bake(scansFolder: options.text("scans"), output: options.text("out"))

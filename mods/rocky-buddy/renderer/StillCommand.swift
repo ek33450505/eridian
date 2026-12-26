@@ -1,5 +1,6 @@
 import Foundation
 import UniformTypeIdentifiers
+import simd
 
 struct StillOptions {
   struct Shot {
@@ -16,6 +17,10 @@ struct StillOptions {
   var shots: [Shot]
   /// Red, green and blue, 0...255.
   var background: [Float]
+  /// How far the work stone is carved, see `MeshSlot.workStone(stage:)`, if it is not as far as the script gets it.
+  var stage: Int?
+  /// Shows the work stone above him, with the star's front toward the camera. For looking at it only.
+  var isHeld: Bool
 
   /// Reads a script such as `idle:0.5;working:0.45`: a mood, and how long he has been in it.
   static func parseScript(_ text: String) throws -> [Shot] {
@@ -28,6 +33,21 @@ struct StillOptions {
     }
     guard (1...16).contains(shots.count) else { throw RendererError("--script needs 1 to 16 shots") }
     return shots
+  }
+
+  fileprivate func placeWorkStone(in parts: [Part]) -> [Part] {
+    guard let stage else { return parts }
+    var parts = parts
+    parts[Rig.workStonePart].mesh = MeshSlot.workStone(stage: stage)
+    if isHeld {
+      let position = Vec3(0.1, 2.24, 1.1)
+      let toCamera = normalize(Camera.eye - position)
+      let right = normalize(cross(Vec3(0, 1, 0), toCamera))
+      parts[Rig.workStonePart].position = position
+      parts[Rig.workStonePart].rotation =
+        float3x3(right, cross(toCamera, right), toCamera) * StarPose.axes.transpose
+    }
+    return parts
   }
 }
 
@@ -48,7 +68,7 @@ func still(_ options: StillOptions) throws {
     rig.advance(steps: Int(3 * Rig.stepsPerSecond))  // settles into the idle stance first
     rig.setMood(shot.mood)
     rig.advance(steps: Int((shot.seconds * Rig.stepsPerSecond).rounded()))
-    let picture = try tracer.render(rig.parts(), frame: i)
+    let picture = try tracer.render(options.placeWorkStone(in: rig.parts()), frame: i)
     gpuSeconds += tracer.gpuSeconds
     for y in 0..<height {
       for x in 0..<width {

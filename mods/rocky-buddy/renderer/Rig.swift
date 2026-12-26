@@ -19,13 +19,19 @@ enum MeshSlot {
   static let farFinger = 17  // one per finger
   static let workStone = 20
   static let hammerStone = 21
-  static let count = 22
+  static let carvedStone = 22  // five, the work stone's later stages
+  static let count = 27
+
+  /// The last stage of the work stone: a star. Stage 0 is the stone he starts with.
+  static let lastStage = count - carvedStone
+
+  static func workStone(stage: Int) -> Int { stage == 0 ? workStone : carvedStone + stage - 1 }
 }
 
 /// One stone, placed in the world.
 struct Part {
   var mesh: Int
-  /// The limb it belongs to; -1 for the shell and 9 for the loose stones.
+  /// The limb it belongs to; -1 for the shell, 9 for the two loose stones and 10 for the chips.
   var limb: Int
   var rotation: float3x3
   var position: Vec3
@@ -36,8 +42,13 @@ struct Rig {
   /// The leg behind his body.
   static let rearLimb = 3
   static let fingerCount = 3
-  /// The shell, nine stones for every limb, and the two loose stones. It never changes.
-  static let partCount = 1 + limbCount * (3 + 2 * fingerCount) + 2
+  /// The shell, nine stones for every limb, the two loose stones and the chips. It never changes.
+  static let partCount = workStonePart + 1 + chipCount
+  /// Where the two loose stones are in `parts()`.
+  static let hammerPart = 1 + limbCount * (3 + 2 * fingerCount)
+  static let workStonePart = hammerPart + 1
+  /// How many chips fly off when a blow changes the work stone's shape.
+  private static let chipCount = 4
   static let stepsPerSecond: Float = 120
 
   private static let stepLength: Float = 1 / stepsPerSecond
@@ -59,13 +70,53 @@ struct Rig {
   private static let hammerReach: Float = 0.30
   private static let hammerGrip = hammerRest - normalize(hammerDirection) * hammerReach
   private static let hammerRestRotation = rotation(yaw: 0.4, pitch: 0, roll: 0)
-  private static let workPlace = Vec3(-0.05, 0.155, 1.26)
+  /// Where the middle of the work stone is, as long as he does not lift it.
+  static let workPlace = Vec3(-0.05, 0.155, 1.26)
   private static let hammerDirection = Vec3(0, -1, 0.08)
+  /// After how many hard blows the work stone gets to its next stage.
+  private static let stageBlows = [3, 8, 15, 25, 38]
+  /// From this stage on it has a front, which faces the camera unless he is just turning it, and he is proud of it.
+  private static let firstShownStage = 2
   /// How far he turns the work stone in one go, in radians.
   private static let stoneTurn: Float = 0.6
   /// Where the left hand holds the work stone, seen from the stone, and which way it points there.
   private static let holdPlace = Vec3(-0.35, 0.245, -0.08)
   private static let holdDirection = Vec3(0.80, -0.70, 0.08)
+  private static let holdCurl: Float = 0.42
+  /// How much closer to the stone's middle that hand gets at every stage, because the stone gets narrower.
+  private static let holdSlack: [Float] = [0, 0.040, 0.070, 0.077, 0.083, 0.085]
+  /// How the stone turns in the lift, in the plane of the picture: hanging from the hand, and high up. Three
+  /// fifths of a turn, so a star stands upright again.
+  private static let (hangingRoll, liftedRoll): (Float, Float) = (-0.60, -1.2 * .pi)
+  /// From how the stone is turned high up to how it stands on the ground.
+  private static let rollBack = simd_quatf(angle: -liftedRoll, axis: StarPose.axes.columns.2)
+  /// How he takes the stone to lift it, at every stage from the first carved one: so that the hand is below it
+  /// when it is up, see `StarPose.grips`. On the ground that is three fifths of a turn back.
+  private static let liftHolds: [(place: Vec3, direction: Vec3, side: Vec3)] = StarPose.grips.map {
+    let back = rollBack
+    let direction = back.act($0.direction)
+    let twist = simd_quatf(angle: 1.05, axis: direction)
+    let place = back.act($0.point - StarPose.center) + StarPose.center - direction * StarPose.gripReach
+    return (place, direction, twist.act(back.act(StarPose.axes.columns.0)))
+  }
+  /// How he shows it, once it is up: each foot of the star stands on a fingertip, and the third finger is behind
+  /// them. So nothing hides its outline or fills the notch between the feet.
+  private static let showHold: (hand: float3x3, wrist: Vec3) = {
+    let direction = normalize(Vec3(-0.02, 1, 0.20))
+    let hand = simd_quatf(angle: 1.90, axis: direction) * simd_quatf(from: Vec3(0, 1, 0), to: direction)
+    let axes = float3x3(rollBack) * StarPose.axes
+    return (axes * float3x3(hand), StarPose.center + axes * Vec3(-0.05, -0.485, -0.08))
+  }()
+  /// Up there it stands square to the camera, but turned a little to the light from the left.
+  private static let (showLean, showYaw): (Float, Float) = (0.05, -0.12)
+  private static let showCurl: Float = 0.50
+  /// How much more than that each finger is curled.
+  private static let showFingers = Vec3(0.01, -0.26, 0.22)
+  /// Where the middle of the star is when he shows it.
+  private static let showPlace = Vec3(-0.90, 2.33, 0.85)
+  /// Where the hand is with the stone behind his body, and which way it points there.
+  private static let behindPlace = Vec3(-0.61, 0.85, -0.43)
+  private static let behindDirection = normalize(Vec3(0.60, 0.38, -0.72))
   /// Where the hand of a thinking Rocky is, in the shell's own coordinates: at its lower front edge, like a hand on a
   /// chin, with the dark underside behind it.
   private static let chinPlace = Vec3(0.175, -0.308, 1.116)
@@ -87,7 +138,7 @@ struct Rig {
 
   /// What a limb is for. A new goal starts a new trip; within a goal the limb follows its place exactly.
   private enum Goal {
-    case ground, tapping, shell, hammer, strike, look, workStone, clutch, sky, raised
+    case ground, tapping, shell, hammer, strike, look, workStone, clutch, sky, raised, carry, behind
   }
 
   /// Where a mood wants a limb instead of on the ground.
@@ -276,10 +327,16 @@ struct Rig {
     /// The first strike after he picks up the hammer is a short one.
     static let first = Blow(top: 0.66, raise: 0.33, hang: 0.03, fall: 0.24)
 
+    /// A light tap on a stone that is finished. He takes aim for a while.
+    static func tap(pace: Float) -> Blow {
+      let top = mix(0.36, 0.46, pace)
+      return Blow(top: top, raise: 0.45, hang: mix(0.35, 0.90, pace), fall: 0.30 * top.squareRoot())
+    }
+
     /// A high swing takes its time, and even the shortest one is not hurried. `pace` is from 0 to 1.
     init(pace: Float) {
       top = mix(0.87, 1, pace)
-      raise = 0.52 + 0.13 * pace
+      raise = 0.54 + 0.11 * pace
       hang = 0.03 + 0.10 * pace
       fall = 0.30 * top.squareRoot()
     }
@@ -289,6 +346,8 @@ struct Rig {
     }
 
     var contact: Float { raise + hang + fall }
+    /// Hard enough to break something off.
+    var isHard: Bool { top > 0.8 }
   }
 
   private(set) var mood = Mood.idle
@@ -345,7 +404,60 @@ struct Rig {
   private var workTurnBase: Float = 0
   /// How far the holding hand is around the work stone from its usual place. Negative is toward his body.
   private var holdTurn: Float = 0
+  /// How far he turns the stone in this look at it.
+  private var lookTurn = Rig.stoneTurn
+  private var isLooking = false
+  /// Brings the stone's front back when such a look is interrupted.
+  private var homeward = Spring()
+  /// The next blow gives the stone a front, so it has to lie straight before that.
+  private var mustTurnHome: Bool {
+    blows == Rig.stageBlows[Rig.firstShownStage - 1] - 1 && abs(workTurn) > 0.01
+  }
   private var impact: Float = 0
+
+  // The work stone gets smaller blow by blow. He shows it once, and carves a new one after that.
+  /// Hard blows since it was fresh.
+  private var blows = 0
+  private var stage: Int { Rig.stageBlows.lastIndex { $0 <= blows }.map { $0 + 1 } ?? 0 }
+  /// He has shown it and set it down in peace: the next work needs a fresh one.
+  private var isShown = false
+  /// For how long he has held it high, and how long is enough. When work calls him down, that does not count.
+  private var showTime: Float = 0
+  private static let shownAfter: Float = 1
+  /// What the left hand does with the work stone, other than holding it for the hammer.
+  private enum Errand {
+    case none
+    /// The stone is on the ground: he turns its front back before he lets go of it.
+    case turningBack
+    /// He takes hold of it to lift it, or to bring it away.
+    case takingUp, takingAway
+    /// It is in his hand: on the way up and there, behind him, and on the way to its place.
+    case lifting, hiding
+    case settingDown
+    /// It stands, and the hand opens around it: for how long already.
+    case lettingGo(Float)
+  }
+  private var errand = Errand.none
+  /// How a hand holds the stone, seen from the stone: how the hand is turned, and where the wrist is.
+  private struct Hold {
+    var hand: float3x3
+    var wrist: Vec3
+  }
+  /// The work stone's place and turn when it is in the hand, and how he took it.
+  private var stonePosition = Rig.workPlace
+  private var stoneRotation = matrix_identity_float3x3
+  private var stoneGrip: Hold?
+  /// 0 while the stone follows the hand, 1 when it stands in its place again.
+  private var stoneSeat: Float = 0
+  /// How far the stone is turned in the picture's plane, and how far the hand is on its way behind his body.
+  private var stoneRoll = Spring()
+  private var hiding = Spring()
+  private var slack = Spring()
+  /// From 0, how he holds the stone for the hammer, to 1, how he holds it to lift it.
+  private var regrip = Spring()
+  /// When the last chips flew, and at which stage.
+  private var chipStart: Float = -99
+  private var chipStage = 0
 
   // Happy: one hop.
   private enum Hop {
@@ -380,14 +492,20 @@ struct Rig {
     moodTime = 0
     isNewMood = true
     beat = 0
-    strikesLeft = 3
-    workTurnBase = workTurn  // he may have been turning the stone
-    holdTurn = 0
+    strikesLeft = mustTurnHome ? 0 : 3
+    // He may have been turning the stone.
+    if stage < Rig.firstShownStage {
+      workTurnBase = workTurn
+      holdTurn = 0
+      homeward = Spring()
+    }
     nextFidget = time + random.between(Rig.fidgetPause)
     nextSign = time + random.between(1.2...2)
-    sign = .breath
+    signStart = -9
     cheerTime = 0
     beckonTime = 0
+    // Good news can be back before he has moved: he cannot crouch for it with the stone in his hand.
+    if case .lifting = errand { errand = .settingDown }
     if case .airborne = hop { return }  // what goes up lands first
     hop = newMood == .happy ? .crouching(0) : .over
   }
@@ -405,6 +523,7 @@ struct Rig {
     if time > Rig.clockLimit { rewindClock() }
 
     var target = restingTarget()
+    isLooking = false
     let lastWiggles = limbs.map(\.wiggle)
     for i in limbs.indices {
       limbs[i].reach = nil
@@ -421,6 +540,7 @@ struct Rig {
     // Whatever comes next, his knees give a little first: he has noticed.
     if moodTime < 0.15 { target.y -= 0.13 }
     if mood != .working { putHammerDown(&target, dt) }
+    tendStone(&target, dt)
     if mood == .worry {
       // He sinks no lower than the leg behind him allows. Once it stands well, a hint of it may show.
       target.y += 1.5 * max(0, rearKneeRise - 0.04 * smoothstep(2, 4, moodTime))
@@ -433,6 +553,7 @@ struct Rig {
     moveLimbs(stanceRadius: target.stanceRadius, dt)
     orientLimbs(dt: dt)
     moveHammer(dt)
+    moveStone(dt)
   }
 
   /// Starts the clock again. The slow drift jumps to another place, and the springs hide that.
@@ -441,6 +562,7 @@ struct Rig {
     fidgetStart -= time
     nextSign -= time
     signStart -= time
+    chipStart -= time
     time = 0
     // Keeps the phase of the 4.2 s thinking loop, and stays past the opening of every mood.
     moodTime = fmod(moodTime, 4.2) + 8.4
@@ -530,11 +652,12 @@ struct Rig {
     target.z += 0.10
     target.y -= 0.07
     target.x += 0.03
-    var holdCurl: Float = 0.42
+    var holdCurl = Rig.holdCurl
     if case .held = hammer {
-      beat += dt
-      let isStriking = strikesLeft > 0
-      let raised = isStriking ? strike(&target, dt) : inspect(&target, &holdCurl)
+      let isWaiting = !isStoneComing
+      if !isWaiting { beat += dt }
+      let isStriking = strikesLeft > 0 && !isWaiting
+      let raised = isWaiting ? 0.38 : isStriking ? strike(&target, dt) : inspect(&target, &holdCurl)
       // Beside the shell and above it at the top, so that the stone shows against the background.
       let position = mix(Vec3(0.03, 0.80, 1.22), Vec3(0.84, Rig.standHeight + 0.66, 0.78), t: raised)
       let tilt = mix(-0.22, 1.75, raised)
@@ -545,16 +668,25 @@ struct Rig {
     } else {
       reachForHammer()
     }
+    limbs[1].reach = holdStone(curl: holdCurl)
+  }
+
+  /// The left hand around the work stone in its place.
+  private func holdStone(curl: Float) -> Reach {
     let around = Rig.rotation(yaw: holdTurn, pitch: 0, roll: 0)
-    limbs[1].reach = Reach(
-      goal: .workStone, position: Rig.workPlace + around * Rig.holdPlace,
-      direction: around * Rig.holdDirection, curl: holdCurl, travelCurl: 0.15)
+    let lift = Rig.liftHolds[max(1, stage) - 1]
+    let place = mix(
+      Rig.holdPlace - normalize(Rig.holdPlace) * slack.position, lift.place, t: regrip.position)
+    let direction = mix(normalize(Rig.holdDirection), lift.direction, t: regrip.position)
+    return Reach(
+      goal: .workStone, position: Rig.workPlace + around * place, direction: around * direction,
+      curl: curl, travelCurl: stoneGrip == nil ? 0.15 : curl)
   }
 
   private mutating func reachForHammer() {
     beat = 0
-    strikesLeft = 3
-    blow = .first
+    strikesLeft = mustTurnHome ? 0 : 3
+    blow = stage == MeshSlot.lastStage ? .tap(pace: 0) : .first
     limbs[0].reach = Reach(
       goal: .hammer, position: Rig.hammerGrip, direction: Rig.hammerDirection, curl: Rig.closedHand,
       travelCurl: Rig.openHand)
@@ -583,35 +715,61 @@ struct Rig {
     }
     if beat >= contact && beat - dt < contact {
       impact = top
-      body.y.velocity -= 0.10
-      body.pitch.velocity += 0.12
+      let force: Float = stage == MeshSlot.lastStage ? 0.4 : 1
+      body.y.velocity -= 0.10 * force
+      body.pitch.velocity += 0.12 * force
+      if blow.isHard {
+        let before = stage
+        blows += 1
+        if stage != before { (chipStart, chipStage) = (time, stage) }
+      }
     }
     if beat >= contact + 0.22 {
       beat = 0
       strikesLeft -= 1
+      if mustTurnHome { strikesLeft = 0 }
       // Never the same pace twice in a row.
       pace = fmod(pace + variation.between(0.3...0.7), 1)
-      blow = Blow(pace: pace)
+      blow = stage == MeshSlot.lastStage ? .tap(pace: pace) : Blow(pace: pace)
     }
     target.roll -= 0.07 * height
     target.y += 0.04 * height
     return height
   }
 
-  /// Turns the work stone and looks at it: the holding hand opens, reaches further around the stone and closes
-  /// again, and then turns back together with it. Returns how high the other hand is.
+  /// Turns the work stone and looks at it. At first the holding hand opens, reaches further around the stone and
+  /// closes again, and then turns back together with it: one look turns it, the next one turns it back. Once the
+  /// stone has a front, the hand turns it aside and back in one go. Returns how high the other hand is.
   private mutating func inspect(_ target: inout Target, _ holdCurl: inout Float) -> Float {
-    let progress = beat / 2.3
-    let regrip = Rig.ease(clamp((beat - 0.30) / 0.50, 0, 1))
-    let turned = Rig.ease(clamp((beat - 1.00) / 0.80, 0, 1))
-    holdTurn = Rig.stoneTurn * (turned - regrip)
-    workTurn = workTurnBase + Rig.stoneTurn * turned
-    if beat > 0.15 && beat < 0.72 { holdCurl = 0.20 }
+    // Right before the blow that gives it a front it has to come back too.
+    let isNext = blows == Rig.stageBlows[Rig.firstShownStage - 1] - 1 && abs(workTurnBase) < 0.01
+    let hasFront = isNext || stage >= Rig.firstShownStage
+    isLooking = true
+    if beat <= Rig.stepLength * 1.5 {
+      // Which way he turned it last tells which way comes next.
+      if hasFront { lookTurn = lookTurn < 0 ? 0.75 * Rig.stoneTurn : -Rig.stoneTurn }
+      if !hasFront { lookTurn = abs(workTurnBase) > 0.01 ? -workTurnBase : Rig.stoneTurn }
+    }
+    let duration: Float = stage == MeshSlot.lastStage ? 3.4 : hasFront ? 2.6 : 2.3
+    let progress = beat / duration
+    if hasFront {
+      let away = Rig.ease(clamp((beat - 0.30) / 0.75, 0, 1))
+      let back = Rig.ease(clamp((beat - duration + 0.95) / 0.75, 0, 1))
+      holdTurn = lookTurn * (away - back)
+      workTurn = holdTurn
+    } else {
+      let regrip = Rig.ease(clamp((beat - 0.30) / 0.50, 0, 1))
+      let turned = Rig.ease(clamp((beat - 1.00) / 0.80, 0, 1))
+      holdTurn = lookTurn * (turned - regrip)
+      workTurn = workTurnBase + lookTurn * turned
+      if beat > 0.15 && beat < 0.72 { holdCurl = 0.20 }
+    }
     target.yaw += 0.16 * sin(progress * 3.14159)
     target.pitch += 0.05
     if progress >= 1 {
       beat = 0
-      strikesLeft = 2 + Int(random.unit() * 3)
+      let more = random.unit()
+      strikesLeft = stage == MeshSlot.lastStage ? 1 + Int(more * 2) : 2 + Int(more * 3)
       workTurnBase = workTurn
     }
     return 0.38 + 0.02 * sin(time * 2)
@@ -664,6 +822,7 @@ struct Rig {
       target.frequency = 15
       target.damping = 0.9
       if elapsed > 0.15 { target.y -= 0.27 }
+      if isWorthShowing, case .none = errand { errand = .takingUp }
       // With the hammer in his hand he goes down together with it, and jumps as soon as it stands.
       var isRightHandFree = limbs[0].isPlanted
       switch hammer {
@@ -672,7 +831,7 @@ struct Rig {
         if limbs[0].wrist.y > 1.2 { return }
       case .lettingGo: isRightHandFree = true
       }
-      let isReady = isRightHandFree && limbs[1].isPlanted
+      let isReady = isRightHandFree && (limbs[1].isPlanted || isAboutToLift)
       hop = elapsed > 0.38 && isReady ? .pushing : .crouching(elapsed + Rig.stepLength)
       return
     case .pushing: return
@@ -702,6 +861,253 @@ struct Rig {
       for finger in 0..<Rig.fingerCount {
         limbs[i].wiggle[finger] = wriggle * isThere * sin(time * 21 - Float(finger) * 1.9)
       }
+    }
+  }
+
+  // MARK: - The work stone in the left hand
+
+  private var isWorthShowing: Bool { stage >= Rig.firstShownStage && !isShown }
+
+  /// The hand is closed around the stone in its place, and the stone lies straight.
+  private var isGripping: Bool {
+    guard limbs[1].goal == .workStone, case .holding = limbs[1].mode else { return false }
+    return abs(limbs[1].curl.position - Rig.holdCurl) < 0.05 && abs(slack.velocity) < 0.05
+  }
+  private var isAboutToLift: Bool {
+    if case .takingUp = errand { isGripping && abs(holdTurn) < 0.02 && regrip.position > 0.96 } else { false }
+  }
+  /// The stone to work on is there, or will be before the hammer comes down.
+  private var isStoneComing: Bool {
+    switch errand {
+    case .none: return !isShown
+    case .turningBack, .lettingGo: return !isShown
+    case .takingUp, .takingAway, .lifting, .hiding: return false
+    case .settingDown:
+      guard case .travelling(let trip) = limbs[1].mode, limbs[1].goal == .workStone else { return false }
+      return !isShown && trip.progress > 0.6
+    }
+  }
+
+  /// Everything the left hand does with the work stone except holding it for the hammer. It goes before what the
+  /// mood wants of that hand: he never drops the stone.
+  private mutating func tendStone(_ target: inout Target, _ dt: Float) {
+    startErrand()
+    let isHeld = stoneGrip != nil
+    var (roll, isHiding) = (Float(0), false)
+    var reach: Reach?
+    switch errand {
+    case .none: break
+    case .turningBack:
+      reach = holdStone(curl: Rig.holdCurl)
+      if abs(holdTurn) < 0.008 { errand = .none }
+    case .takingUp:
+      reach = holdStone(curl: Rig.holdCurl)
+      if case .pushing = hop {
+        grabStone()
+        errand = .lifting
+        // His left shoulder feels it.
+        body.roll.velocity += 0.45
+      }
+    case .takingAway:
+      reach = holdStone(curl: Rig.holdCurl)
+      if isGripping && regrip.position < 0.04 {
+        grabStone()
+        errand = .hiding
+      }
+    case .lifting:
+      let isRising: Bool
+      switch hop {
+      case .pushing: isRising = true
+      case .airborne(let speed): isRising = speed > 0.6
+      case .crouching, .over: isRising = false
+      }
+      if gripShift >= 1 { showTime += dt }
+      reach = carryStone(high: !isRising)
+      roll = isRising ? Rig.hangingRoll : Rig.liftedRoll
+      target.roll += 0.05
+      if !isRising { target.x += 0.03 }
+    case .hiding:
+      isHiding = true
+      reach = Reach(
+        goal: .behind, position: Rig.behindPlace, direction: Rig.behindDirection, curl: Rig.holdCurl,
+        travelCurl: Rig.holdCurl)
+      if limbs[1].goal == .behind && limbs[1].hasArrived && hiding.position > 0.97 {
+        takeFreshStone()
+        errand = .settingDown
+      }
+    case .settingDown:
+      reach = holdStone(curl: Rig.holdCurl)
+      if let grip = stoneGrip {
+        // The hand still turns, so it goes where the stone is over its place, and lower the straighter it stands.
+        let turned = min(0.14, 0.40 * abs(stoneRoll.position)) + 0.02 * (1 - stoneSeat)
+        reach?.position = Rig.workPlace + Vec3(0, turned, 0) + stoneTurnInHand * shifted(grip).wrist
+      }
+      // Not as long as the stone is still beside the leg next to it.
+      if !isSinking && !isCrouchingToHop && mood != .working && limbs[1].wrist.z > 0.6 {
+        target.x -= 0.08
+        target.z += 0.16
+        target.pitch += 0.08
+      }
+      if !isHeld { errand = mood == .working ? .none : .lettingGo(0) }
+    case .lettingGo(let elapsed):
+      reach = holdStone(curl: 0.15)
+      errand = elapsed < 0.14 ? .lettingGo(elapsed + dt) : .none
+    }
+    if let reach {
+      limbs[1].reach = reach
+      limbs[1].wiggle = Rig.showFingers * gripShift
+    }
+
+    stoneRoll.pull(to: roll, frequency: 6, damping: 1, dt: dt)
+    hiding.pull(to: isHiding ? 1 : 0, frequency: 7, damping: 1, dt: dt)
+    slack.pull(to: Rig.holdSlack[stage], frequency: 12, damping: 1, dt: dt)
+    // Once it is in his hand he holds it one way until it stands again.
+    if stoneGrip == nil {
+      var isForLift = false
+      switch errand {
+      case .takingUp: isForLift = true
+      case .lettingGo: isForLift = regrip.position > 0.5
+      default: break
+      }
+      regrip.pull(to: isForLift ? 1 : 0, frequency: 14, damping: 1, dt: dt)
+    }
+    // He turns after it with his shoulder.
+    target.yaw -= 0.22 * hiding.position
+    target.pitch -= 0.10 * hiding.position
+    target.x += 0.05 * hiding.position
+    if let grip = stoneGrip {
+      let hand = stoneTurnInHand * shifted(grip).hand
+      let curl = mix(Rig.holdCurl, Rig.showCurl, gripShift)
+      limbs[1].reach?.direction = hand.columns.1
+      limbs[1].reach?.curl = curl
+      limbs[1].reach?.travelCurl = curl
+    } else if isLooking {
+      homeward = Spring(position: holdTurn, velocity: (holdTurn - homeward.position) / dt)
+    } else if stage >= Rig.firstShownStage {
+      // Its front comes back before anything else.
+      homeward.pull(to: 0, frequency: 13, damping: 1, dt: dt)
+      holdTurn = abs(homeward.position) + abs(homeward.velocity) < 0.002 ? 0 : homeward.position
+      (workTurn, workTurnBase) = (holdTurn, 0)
+    }
+  }
+
+  /// What the mood wants of the stone now.
+  private mutating func startErrand() {
+    switch errand {
+    case .none, .turningBack:
+      if mood == .working {
+        errand = isShown ? .takingAway : .none
+      } else if case .none = errand, abs(holdTurn) > 0.008, limbs[1].goal == .workStone {
+        errand = .turningBack
+      }
+    case .takingUp:
+      if mood != .happy { errand = abs(holdTurn) > 0.008 ? .turningBack : .none }
+    case .takingAway:
+      if mood != .working { errand = .none }
+    case .lifting:
+      if mood == .working { showTime = 0 }
+      if mood != .happy || cheerTime >= 2.5 { errand = .settingDown }
+    case .hiding:
+      if mood != .working { errand = .settingDown }
+    case .settingDown:
+      if mood == .working { showTime = 0 }
+    case .lettingGo: break
+    }
+  }
+
+  private mutating func grabStone() {
+    (stoneSeat, showTime) = (0, 0)
+    stoneGrip = Hold(
+      hand: stoneRotation.transpose * holdingHand,
+      wrist: stoneRotation.transpose * (joints(of: 1).wrist - stonePosition))
+    (holdTurn, workTurn, workTurnBase, homeward) = (0, 0, 0, Spring())
+  }
+
+  /// Behind his body one stone is as good as another.
+  private mutating func takeFreshStone() {
+    blows = 0
+    isShown = false
+    blow = .first
+    (slack, regrip) = (Spring(), Spring())
+    stoneGrip?.wrist = Rig.holdPlace
+  }
+
+  /// How far he has changed his grip, from 0, how he took the stone, to 1, how he shows it. He does it in the
+  /// swing, while everything moves fast.
+  private var gripShift: Float { smoothstep(0.35, 0.95, stoneRoll.position / Rig.liftedRoll) }
+  private func shifted(_ grip: Hold) -> Hold {
+    let shift = gripShift
+    guard shift > 0 else { return grip }
+    let show = Rig.showHold
+    let hand = simd_slerp(simd_quatf(grip.hand), simd_quatf(show.hand), shift)
+    return Hold(hand: float3x3(hand), wrist: mix(grip.wrist, show.wrist, t: shift))
+  }
+
+  private var holdingHand: float3x3 {
+    Rig.basis(along: limbs[1].direction, side: limbs[1].handSide.side)
+  }
+
+  /// How the stone in his hand is turned, compared to how it stands in its place. In the lift its front keeps
+  /// facing the camera, and high up it leans back a little to get more of the light from above.
+  private var stoneTurnInHand: float3x3 {
+    // Only the usual hold goes there.
+    let rest = normalize(Rig.holdDirection)
+    let away = simd_quatf(from: rest, to: normalize(mix(rest, Rig.behindDirection, t: hiding.position)))
+    return float3x3(away * Rig.stoneTurn(roll: stoneRoll.position))
+  }
+  private static func stoneTurn(roll: Float) -> simd_quatf {
+    let height = clamp(roll / liftedRoll, 0, 1)
+    let lean = simd_quatf(angle: showLean * height, axis: StarPose.axes.columns.0)
+    let aside = simd_quatf(angle: showYaw * height, axis: StarPose.axes.columns.1)
+    return aside * lean * simd_quatf(angle: roll, axis: StarPose.axes.columns.2)
+  }
+
+  /// First the stone hangs from the hand while his legs push both up, then the arm swings it out and up. Up there
+  /// it has to stay in the picture, so the hand is a little lower than the other one.
+  private func carryStone(high: Bool) -> Reach {
+    let curl = Rig.holdCurl
+    guard high else {
+      return Reach(
+        goal: .carry, position: Vec3(-0.66, 0.66 + footLift, 1.14), direction: Vec3(0, -1, 0), curl: curl,
+        travelCurl: curl)
+    }
+    let vigour = 1 - 0.75 * smoothstep(2.0, 3.2, cheerTime)
+    let sway = Vec3(0.05 * sin(time * 3.75), 0.03 * cos(time * 3.75), 0) * vigour
+    let wrist = Rig.stoneTurn(roll: Rig.liftedRoll).act(Rig.showHold.wrist - StarPose.center)
+    return Reach(
+      goal: .sky, position: Rig.showPlace + sway + wrist,
+      direction: Vec3(0, 1, 0), curl: curl, travelCurl: curl)
+  }
+
+  /// In the hand the stone moves exactly as he took it, and it stands in its place before he lets go.
+  private mutating func moveStone(_ dt: Float) {
+    let rest = (
+      // A blow knocks it aside a little, less than an eye can follow.
+      position: Rig.workPlace + Vec3(-0.008, 0.006, 0) * impact,
+      rotation: Rig.rotation(yaw: workTurn, pitch: 0.02 * impact, roll: 0.02 * impact)
+    )
+    guard let taken = stoneGrip else {
+      (stonePosition, stoneRotation) = rest
+      return
+    }
+    let grip = shifted(taken)
+    let turn = holdingHand * grip.hand.transpose
+    let place = joints(of: 1).wrist - turn * grip.wrist
+    var isBack = false
+    if case .settingDown = errand, limbs[1].goal == .workStone {
+      isBack = distance(place, rest.position) < 0.04 && abs(stoneRoll.position) < 0.08
+        && hiding.position < 0.05
+    }
+    stoneSeat = clamp(stoneSeat + (isBack ? dt : -dt) / 0.15, 0, 1)
+    let seat = Rig.ease(stoneSeat)
+    stonePosition = mix(place, rest.position, t: seat)
+    stoneRotation = float3x3(simd_slerp(simd_quatf(turn), simd_quatf(rest.rotation), seat))
+    if stoneSeat >= 1 {
+      stoneGrip = nil
+      if showTime >= Rig.shownAfter { isShown = true }
+      // The ground takes the weight, and he settles.
+      body.y.velocity -= 0.12
+      body.roll.velocity -= 0.15
     }
   }
 
@@ -869,8 +1275,9 @@ struct Rig {
           startTrip(i, to: place)
         }
       case .travelling, .holding:
-        // Two moods can want the same thing at different places.
-        let isElsewhere = isNewMood && distance(place, limbs[i].place) > 0.002
+        // Two moods can want the same thing at different places. With the stone he just goes on.
+        let hasStone = i == 1 && stoneGrip != nil
+        let isElsewhere = isNewMood && !hasStone && distance(place, limbs[i].place) > 0.002
         if isElsewhere || limbs[i].goal != reach?.goal ?? .ground { startTrip(i, to: place) }
       }
       limbs[i].place = place
@@ -897,6 +1304,8 @@ struct Rig {
         // The whole body feels a foot come down, and more so from high up.
         if reach == nil && !isInAir { body.y.velocity -= 0.20 + 0.35 * max(0, trip.from.y - place.y) }
       }
+      // The stone in the hand sets the pace.
+      if i == 1 && stoneGrip != nil { turnFrequency = 50 }
       limbs[i].velocity = (limbs[i].wrist - last) / dt
       limbs[i].curl.pull(to: curl, frequency: 17, damping: 1, dt: dt)
       turnHand(i, toward: normalize(direction), frequency: turnFrequency, dt)
@@ -946,6 +1355,19 @@ struct Rig {
       if mood == .happy { trip.duration = min(trip.duration, 0.76) }
     case .strike:
       trip.duration = 0.38
+    case .carry:
+      trip.duration = 0.55
+      trip.lift = 0
+    case .behind:
+      trip.duration = 0.72
+      trip.lift = 0.10
+      trip.sideways = 0.08...1
+    case .workStone where stoneGrip != nil:
+      // Down from above at the end, or around his side from behind.
+      let isBehind = from.z < 0.6
+      trip.duration = isBehind ? 0.82 : mood == .happy ? 0.92 : clamp(0.45 + 0.25 * way, 0.45, 0.80)
+      trip.lift = isBehind ? 0.14 : 0.05
+      trip.sideways = 0...(isBehind ? 0.85 : 0.70)
     default:
       if isLow { trip.sideways = 0.15...1 }
       if goal == .raised { trip.duration *= 1.15 }  // unhurried: he asks, he does not cheer
@@ -964,6 +1386,11 @@ struct Rig {
     switch (i, goal) {
     case (0, .clutch): return Vec3(0.20, 0, 0.20) * height
     case (0, .ground), (0, .tapping): return Vec3(0.20, 0, 0.10) * height
+    case (1, .behind): return Vec3(-0.50, -0.16, 0)
+    case (1, .workStone) where from.z < 0.6 && stoneGrip != nil:
+      // Out from behind him, between his body and the leg next to it, wherever he turns back.
+      let isBehind = smoothstep(0.6, -0.2, from.z)
+      return Vec3(min(0, -0.90 - 0.5 * from.x) * isBehind, -0.20 * smoothstep(0.4, 0.8, from.y), 0)
     case (1, .clutch): return Vec3(-0.10, 0, 0.50) * height
     case (1, .ground), (1, .tapping), (1, .workStone): return Vec3(-0.10, 0, 0.40) * height
     // Out of a crouch with his feet drawn in he comes further forward.
@@ -997,15 +1424,26 @@ struct Rig {
       var pole = Vec3(aside, mix(0.45, -0.45, raised), 0) + joints.outward * 1.1
       // To swing a stone he keeps the elbow out to the side all the way.
       if limbs[i].goal == .strike || limbs[i].goal == .look { pole = Vec3(1, 0.30, 0) }
+      if i == 1 && stoneGrip != nil {
+        // To reach behind his body he keeps the elbow low in front.
+        let isBehind = smoothstep(0.9, 0.2, joints.wrist.z) * (1 - smoothstep(1.1, 1.6, joints.wrist.y))
+        pole = mix(normalize(pole), normalize(Vec3(-0.50, -0.40, 0.77)), t: isBehind)
+      }
       limbs[i].bend.turn(toward: normalize(pole), around: joints.aim, maxSpeed: Rig.kneeSpeed, dt)
 
       let shin = normalize(joints.wrist - knee(joints, bend: limbs[i].bend.side))
       limbs[i].knuckleSide.turn(
         toward: cross(limbs[i].bend.side, joints.aim),
         around: normalize(shin * 0.02 + direction * 0.12), maxSpeed: Rig.twistSpeed, dt)
+      let isCarrying = i == 1 && stoneGrip != nil
+      var side = abs(direction.y) > 0.8 ? joints.outward : Vec3(0, 1, 0)
+      if i == 1, let grip = stoneGrip {
+        side = (stoneTurnInHand * shifted(grip).hand).columns.0
+      } else if i == 1 && regrip.position > 0.02 {
+        side = Rig.liftHolds[max(1, stage) - 1].side
+      }
       limbs[i].handSide.turn(
-        toward: abs(direction.y) > 0.8 ? joints.outward : Vec3(0, 1, 0), around: direction,
-        maxSpeed: Rig.twistSpeed, dt)
+        toward: side, around: direction, maxSpeed: isCarrying ? 8 : Rig.twistSpeed, dt)
     }
   }
 
@@ -1044,11 +1482,44 @@ struct Rig {
         mesh: MeshSlot.hammerStone, limb: 9, rotation: hammerRotation, position: hammerPosition))
     parts.append(
       Part(
-        mesh: MeshSlot.workStone, limb: 9,
-        // A blow knocks it aside a little, less than an eye can follow.
-        rotation: Rig.rotation(yaw: workTurn, pitch: 0.02 * impact, roll: 0.02 * impact),
-        position: Rig.workPlace + Vec3(-0.008, 0.006, 0) * impact))
+        mesh: MeshSlot.workStone(stage: stage), limb: 9, rotation: stoneRotation, position: stonePosition))
+    addChips(to: &parts)
     return parts
+  }
+
+  /// The chips of the last blow that changed the stone. They fly off low, fall, lie there and shrink away. The rest
+  /// of the time they are specks inside the stone.
+  private func addChips(to parts: inout [Part]) {
+    let age = time - chipStart
+    for i in 0..<Rig.chipCount {
+      func random(_ use: Int32) -> Float { latticeHash(Int32(i), use, Int32(chipStage), seed: 91) }
+      let size = mix(0.10, 0.17, random(0)) * (1 - smoothstep(1.1, 1.6, age))
+      guard age >= 0 && size > 0.004 else {
+        parts.append(
+          Part(
+            mesh: MeshSlot.workStone(stage: 1), limb: 10, rotation: float3x3(diagonal: Vec3(repeating: 1e-3)),
+            position: stonePosition))
+        continue
+      }
+      // To the right and to the front, away from the hand that holds the stone.
+      let angle = mix(-0.5, 1.9, (Float(i) + random(1)) / Float(Rig.chipCount))
+      let away = Vec3(cos(angle), 0, sin(angle))
+      let start = Rig.workPlace + Vec3(0, 0.08, 0) + away * 0.14
+      let (speed, rise) = (mix(0.55, 1.0, random(2)), mix(0.5, 1.1, random(3)))
+      let floor = 0.13 * size
+      let height = start.y - floor
+      let landing = (rise + (rise * rise + 2 * Rig.gravity * height).squareRoot()) / Rig.gravity
+      let flown = min(age, landing)
+      var place = start + away * speed * flown
+      // It slides a little further when it hits the ground.
+      place += away * speed * 0.06 * (1 - exp(-max(0, age - landing) / 0.06))
+      place.y = age < landing ? start.y + rise * flown - Rig.gravity / 2 * flown * flown : floor
+      let spin = Rig.rotation(yaw: angle + 5 * flown, pitch: 9 * flown * (random(4) - 0.5), roll: 7 * flown)
+      parts.append(
+        Part(
+          mesh: MeshSlot.workStone(stage: 1), limb: 10, rotation: spin * float3x3(diagonal: Vec3(repeating: size)),
+          position: place))
+    }
   }
 
   private var bodyRotation: float3x3 {
@@ -1184,7 +1655,7 @@ func printReferenceMotion() {
       rig.advance(steps: 4)
       frame += 1
       guard frame % 15 == 0 else { continue }
-      for (i, part) in rig.parts().enumerated() {
+      for (i, part) in rig.parts().prefix(Rig.workStonePart + 1).enumerated() {
         let r = part.rotation.columns
         let numbers: [Float] = [
           part.position.x, part.position.y, part.position.z,
@@ -1198,15 +1669,20 @@ func printReferenceMotion() {
 }
 
 /// Prints how far each kind of stone moves and turns (in degrees) at most within 1/30 s, through the script and
-/// then a minute of work. A stone that jumps shows up here as a large number.
+/// then a minute of work, a lift and more work. A stone that jumps shows up here as a large number.
 /// Then how he gets from one mood to another, see `printTransitions`.
 func printLargestSteps() {
   let kinds = ["shell", "upper", "lower", "knuckle", "finger", "work", "hammer"]
-  func kind(_ part: Part) -> String {
+  func kind(_ part: Part, _ before: Part) -> String {
     let firsts = [
       MeshSlot.shell, MeshSlot.upperLimb, MeshSlot.lowerLimb, MeshSlot.knuckle, MeshSlot.nearFinger,
       MeshSlot.workStone, MeshSlot.hammerStone,
     ]
+    if part.limb == 10 { return "chip" }
+    if part.limb == 9 && part.mesh != MeshSlot.hammerStone {
+      let isInPlace = [part, before].allSatisfy { distance($0.position, Rig.workPlace) < 0.012 }
+      return isInPlace ? "work" : "work-held"
+    }
     let name = kinds[firsts.lastIndex { $0 <= part.mesh }!]
     // The two front limbs are also his hands, and those move much faster.
     guard (0..<Rig.limbCount).contains(part.limb) else { return name }
@@ -1215,18 +1691,22 @@ func printLargestSteps() {
   var rig = Rig()
   var last = rig.parts()
   var largest: [String: (move: Float, turn: Float)] = [:]
-  for (mood, seconds) in referenceScript + [(.working, 60)] {
+  let lift: [(Mood, Int)] = [(.working, 60), (.happy, 6), (.idle, 2), (.working, 4)]
+  for (mood, seconds) in referenceScript + lift {
     rig.setMood(mood)
     for _ in 0..<seconds * 30 {
       rig.advance(steps: 4)
       let parts = rig.parts()
       for (part, before) in zip(parts, last) {
+        // Behind his body he takes another stone, and unused chips are too small to see.
+        if part.limb >= 9 && part.mesh != before.mesh && part.mesh == MeshSlot.workStone { continue }
+        if part.limb == 10 && length(before.rotation.columns.0) < 0.01 { continue }
         let turn = simd_quatf(before.rotation.transpose * part.rotation)
         let degrees = 2 * atan2(length(turn.imag), abs(turn.real)) * 180 / .pi
-        var entry = largest[kind(part)] ?? (0, 0)
+        var entry = largest[kind(part, before)] ?? (0, 0)
         entry.move = max(entry.move, distance(part.position, before.position))
         entry.turn = max(entry.turn, degrees)
-        largest[kind(part)] = entry
+        largest[kind(part, before)] = entry
       }
       last = parts
     }
@@ -1236,17 +1716,20 @@ func printLargestSteps() {
   }
   printTransitions()
   printWork()
+  printThinking()
   printWorry()
 }
 
 /// Prints what two minutes of work look like. `blow-pause` is the shortest time from one blow to the next, and
-/// `blow-spread` how much longer the longest is, compared to the average. `stone-jolt` is how far the softest and
-/// the hardest blow move the work stone, and `stone-rest` how far off it still is 0.15 s later. `stone-turn` is how
-/// far he turns it in one go, in degrees, and `hand-slip` how far the hand that holds it moves on it meanwhile.
+/// `blow-spread` how much longer the longest is, compared to the average. `soft-jolt` and `hard-jolt` are how far the
+/// softest and the hardest blow move the work stone, and `stone-rest` how far off it still is 0.15 s later.
+/// `stone-turn` is how far he turns it in one go, in degrees, and `hand-slip` how far the hand that holds it moves on
+/// it meanwhile. All that is before the stone is finished; after that `tap-pause` is the average time between taps,
+/// and `tap-jolt` how far the hardest one moves the stone, also after a break.
 private func printWork() {
   var rig = Rig()
   rig.setMood(.working)
-  let (stone, hand) = (Rig.partCount - 1, 12..<19)  // the knuckle and the fingers of the left hand
+  let (stone, hand) = (Rig.workStonePart, 12..<19)  // the knuckle and the fingers of the left hand
   /// Where the hand is, as the stone sees it.
   func grip(_ parts: [Part]) -> [Vec3] {
     hand.map { parts[stone].rotation.transpose * (parts[$0].position - parts[stone].position) }
@@ -1261,9 +1744,11 @@ private func printWork() {
   var (rest, slip, turned) = (Float(0), Float(0), Float.infinity)
   /// Since the stone began to turn: how the hand held it, and how it lay.
   var turn: (grip: [Vec3], yaw: Float)?
-  for step in 0..<120 * Int(Rig.stepsPerSecond) {
+  // Until the stone is finished.
+  for step in 0..<150 * Int(Rig.stepsPerSecond) {
     rig.advance(steps: 1)
     let parts = rig.parts()
+    if parts[stone].mesh == MeshSlot.workStone(stage: MeshSlot.lastStage) { break }
     let offset = distance(parts[stone].position, home)
     if distance(parts[stone].position, last[stone].position) > 0.004 {
       blows.append(step)
@@ -1285,12 +1770,53 @@ private func printWork() {
   // A longer pause is a look at the stone.
   let pauses = zip(blows.dropFirst(), blows).map { Float($0 - $1) / Rig.stepsPerSecond }.filter { $0 < 1.8 }
   let average = pauses.reduce(0, +) / Float(max(1, pauses.count))
+  // And a minute of finishing it. The first blows are the last ones of the round before.
+  rig.advance(steps: Int(8 * Rig.stepsPerSecond))
+  var (taps, tapJolt): ([Int], Float) = ([], 0)
+  for step in 0..<60 * Int(Rig.stepsPerSecond) {
+    let before = rig.parts()[stone].position
+    rig.advance(steps: 1)
+    let now = rig.parts()[stone].position
+    if distance(now, before) > 0.002 { taps.append(step) }
+    tapJolt = max(tapJolt, distance(now, home))
+  }
+  // The first one after a break is as light as the others.
+  for (mood, seconds) in [(Mood.idle, Float(2)), (.working, 5)] {
+    rig.setMood(mood)
+    for _ in 0..<Int(seconds * Rig.stepsPerSecond) {
+      rig.advance(steps: 1)
+      tapJolt = max(tapJolt, distance(rig.parts()[stone].position, home))
+    }
+  }
+  let tapPause = Float(taps.last! - taps[0]) / Rig.stepsPerSecond / Float(max(1, taps.count - 1))
   let results = [
     ("blow-pause", pauses.min() ?? 0), ("blow-spread", ((pauses.max() ?? 0) - (pauses.min() ?? 0)) / average),
     ("soft-jolt", jolts.min() ?? 0), ("hard-jolt", jolts.max() ?? 0), ("stone-rest", rest),
-    ("stone-turn", turned), ("hand-slip", slip),
+    ("stone-turn", turned), ("hand-slip", slip), ("tap-pause", tapPause), ("tap-jolt", tapJolt),
   ]
   for (name, value) in results { print(name, String(format: "%.3f", value)) }
+}
+
+/// Prints how he strokes his chin, one time after he has settled: `chin-stroke` is how far the hand gets along the
+/// shell, and `chin-drift` how far it moves on the shell while it rests between two strokes.
+private func printThinking() {
+  var rig = Rig()
+  rig.setMood(.thinking)
+  rig.advance(steps: Int(8.4 * Rig.stepsPerSecond))
+  func hand() -> Vec3 {
+    let parts = rig.parts()
+    return parts[0].rotation.transpose * (parts[3].position - parts[0].position)
+  }
+  let start = hand()
+  var (stroke, drift) = (Float(0), Float(0))
+  for step in 0..<Int(4.2 * Rig.stepsPerSecond) {
+    let shift = distance(hand(), start)
+    stroke = max(stroke, shift)
+    if Float(step) / Rig.stepsPerSecond < 0.9 { drift = max(drift, shift) }
+    rig.advance(steps: 1)
+  }
+  print("chin-stroke", String(format: "%.3f", stroke))
+  print("chin-drift", String(format: "%.3f", drift))
 }
 
 /// Prints what five minutes of worry look like, once he has sunk down. `worry-still` is the longest time without
@@ -1333,7 +1859,7 @@ private struct LimbWatch {
   /// Where to find a stone in `Rig.parts()`: the shell comes first, then nine stones for every limb.
   private static func knuckle(_ limb: Int) -> Int { 1 + limb * (3 + 2 * Rig.fingerCount) + 2 }
   private static let fingertips = (0..<Rig.fingerCount).map { knuckle(0) + 2 + 2 * $0 }
-  private static let hammer = Rig.partCount - 2
+  private static let hammer = Rig.hammerPart
   /// How far along its upper stone a limb may still be in the shell: from -1 at the hip to 1 at the knee.
   private static let joinedPart: Float = 0.1
 
@@ -1341,6 +1867,7 @@ private struct LimbWatch {
   private var last: [Part]
   private var lastVelocity = [Vec3](repeating: .zero, count: Rig.limbCount)
   private let hammerRest: Float
+  private let stoneRest: Vec3
   /// Counts down after a strike may have been cut short.
   private var strikeSteps = 0
 
@@ -1367,6 +1894,7 @@ private struct LimbWatch {
   init() {
     last = rig.parts()
     hammerRest = last[LimbWatch.hammer].position.y
+    stoneRest = last[Rig.workStonePart].position
   }
 
   mutating func show(_ mood: Mood, steps: Int) {
@@ -1444,7 +1972,9 @@ private struct LimbWatch {
     let isClosed = distance(tips[0], middle) < 0.175
     let isNear = distance(parts[LimbWatch.knuckle(0)].position, hammer) < 0.32
     if !(isClosed && isNear) { looseHammer += distance(hammer, last[LimbWatch.hammer].position) }
-    hasStruck = distance(parts.last!.position, last.last!.position) > 0.004
+    // A stone in his hand moves too, but it does not start with a jerk.
+    let (stone, before) = (parts[Rig.workStonePart].position, last[Rig.workStonePart].position)
+    hasStruck = distance(stone, before) > 0.004 && distance(before, stoneRest) < 0.002
     last = parts
     moodSteps += 1
     if moodSteps % 4 == 0 { lookAtShell(parts) }
@@ -1488,7 +2018,8 @@ extension Part {
 /// is how deep a limb gets into the shell, and `raised-in-shell` the same on the way out of waiting. `horn` is how
 /// far his rear knee shows above the shell, `sway-horn` the same from other times of his slow sway, and
 /// `hasty-horn` when he is interrupted halfway. `picture-side` is how close a hand gets to the picture's edge,
-/// which is 1. `hand-up` and `other-limbs` tell how he gets from idle to waiting. `early-cheer` and `late-cheer` are the shortest and the longest time from work to raised hands.
+/// which is 1. `hand-up` and `other-limbs` tell how he gets from idle to waiting. `early-cheer` and `late-cheer` are
+/// the shortest and the longest time from work to raised hands.
 private func printTransitions() {
   var (move, speed, jolt, looseHammer) = (Float(0), Float(0), Float(0), Float(0))
   var (depth, horn, side) = (Float(0), Float(0), Float(0))
