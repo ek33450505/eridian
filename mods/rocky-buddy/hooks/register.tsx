@@ -10,7 +10,7 @@ import type {
 import type { Fallback, Frame, Friends, HelperMood, Mood, OwnMood, RockyMood, Work } from '../types'
 import { isLiveOn, isMotionReduced, lendLive, livePicture, NOT_MOUNTED, pictureSize, pulseLive, renewLive, stopLive, TARGET, wantLive, withoutLive } from './live'
 import type { LiveDollar, PaneSide } from './live'
-import { agentOutcome, agentStatus, isPersonAsk, outcomeFor } from './outcome'
+import { agentOutcome, agentStatus, isDone, isPersonAsk, outcomeFor } from './outcome'
 import type { Kind } from './outcome'
 
 const { requestId: PANE, key: IMAGE_KEY } = TARGET
@@ -200,6 +200,7 @@ const LINES: Record<Mood, string> = {
   happy: 'good good good',
   waiting: 'need you, question?',
 }
+const DONE = 'done done done'
 const YES_OR_NO = 'need you: yes, no?'
 // With fullscreen rendering the side pane draws in 23 columns: this much of a line is
 // seen. A fixed line fits; a name in one is cut, never the words after it.
@@ -215,17 +216,56 @@ const clip = (text: string, width: number) =>
 // come to rest, only his body has: his last words stay.
 const RESTS = new Map<unknown, string>([
   ['ready', 'ready ready'],
-  ['done', 'done done done'],
+  ['done', DONE],
+  ['friends', DONE], // none that still counts
   ['stopped', 'stopped stopped'],
 ])
 // The last line of a working or thinking Rocky in this turn, or '' (also after a
 // reload): then he says what a thinking one does.
 let lastWords = ''
+// A tool call that is open: from its start until it settles, or until its loop (the
+// main turn, or the agent's run) ends, which an interrupted one never tells.
+type Call = {
+  agentId: string | undefined
+  // A command that the bubble named: its line, that line with room for a time (the
+  // longest first), and since when it runs. No time is shown where that is not known.
+  timed?: { line: string; withTime: readonly string[]; at?: number; isUnknown: boolean }
+  // What its check asked for ('' if that is not plain, see needOf), until it is answered.
+  need?: string
+  isPrompted: boolean // a permission prompt came up after it had asked
+  isMixed?: true // another was unanswered beside it: nobody can tell when its yes came, or comes
+}
+const calls = new Map<unknown, Call>() // by id, the newest last
+let running: Call | undefined // the one that `lastWords` names, if it is a command
+const drop = (id: unknown) => {
+  if (running !== undefined && calls.get(id) === running) running = undefined
+  calls.delete(id)
+}
+const dropAll = (agentId: string | undefined) => {
+  for (const [id, call] of [...calls]) if (call.agentId === agentId) drop(id)
+}
 const lineFor = (m: Shown) => {
   if (m.mood === 'idle') return m.rest === 'turn' ? lastWords || LINES.thinking : (RESTS.get(m.rest) ?? LINES.idle)
-  if (m.waiting === 'permission') return YES_OR_NO
+  if (m.waiting === 'permission') return needLine()
   const said = typeof m.detail === 'string' ? clean(m.detail, MAX_LINE) : ''
   return said !== '' ? said : LINES[m.mood]
+}
+
+// How long a command runs, from 10 s on: in steps of 10 s, and from 2 minutes in whole minutes.
+const elapsed = (ms: number) => {
+  const s = Math.floor(ms / 1000)
+  return s < 10 ? '' : s < 120 ? `${s - (s % 10)}s` : `${Math.floor(s / 60)}m`
+}
+
+// The line as drawn at clock `now`: that of a running command says how long it
+// has been. Nothing is written for it: the ticker's stamps draw the pane anyway.
+const lineAt = (m: Shown, now: number) => {
+  const line = lineFor(m)
+  const timed = running?.timed
+  if (timed?.at === undefined || timed.isUnknown || running?.isMixed || timed.line !== line || (m.says === true && m.mood !== 'idle')) return line
+  const time = elapsed(now - timed.at)
+  if (time === '') return line
+  return timed.withTime.map(words => `${words} ${time}`).find(words => words.length <= ROOM) ?? line
 }
 
 // The most friends the bubble counts (a runaway number is not worth the room).
@@ -249,20 +289,23 @@ type Shown = Omit<RockyMood, 'mood'> & { mood: Mood }
 // and shows after the answer if its time has not passed); an expired or unknown
 // mood is idle (nothing was written to make it so); and while subagents run the
 // bubble counts them over an idle Rocky, or over a working or thinking one that
-// has no live detail of its own. A line (a tool's narration, a test result, a
-// commit, a failure, a finished agent) shows over the count.
-const shownMood = (stored: RockyMood, now: number): Shown => {
+// has no live detail of its own. After an answered turn he says instead that they
+// still work, until that wait ends (see Wait below). A line (a tool's narration, a
+// test result, a commit, a failure, a finished agent) shows over the count.
+const shownMood = (stored: RockyMood, now: number, friends?: unknown): Shown => {
   if (stored.waiting === 'permission' || stored.waiting === 'question') return { ...stored, mood: 'waiting', detail: '' }
   const base: RockyMood =
     isMood(stored.mood) && stored.until > now ? stored : { ...stored, mood: 'idle', detail: '' }
   const n = friendsAt(stored, now)
   // a face the assistant set shows as it is, even with no line of its own
   const said = stored.says === true && stored.until > now
+  // (With no one counted and nothing going on, no end of the wait is to come.)
+  const isHeld = stored.rest === 'friends' && (n > 0 || isBusy || isSettling)
   const counting =
-    n > 0 && !said && (base.mood === 'idle' || ((base.mood === 'working' || base.mood === 'thinking') && base.detail === ''))
-  return counting
-    ? { ...base, mood: 'working', work: 'run', detail: `friends: ${Math.min(n, MAX_FRIENDS_SHOWN)} working` }
-    : base
+    (n > 0 || isHeld) && !said && (base.mood === 'idle' || ((base.mood === 'working' || base.mood === 'thinking') && base.detail === ''))
+  if (!counting) return base
+  const detail = base.rest === 'friends' ? friendsLine(friends, n, now) : `friends: ${Math.min(n, MAX_FRIENDS_SHOWN)} working`
+  return { ...base, mood: 'working', work: 'run', detail }
 }
 
 // What the helper is told of it. Idle is for a session without a turn: while one
@@ -275,7 +318,7 @@ const poseOf = (m: Shown): HelperMood => {
     case 'happy':
       return m.atEnd === true ? 'happy' : 'nod'
     case 'idle':
-      return m.rest === 'turn' ? 'working run' : m.rest === 'done' ? 'done' : 'idle'
+      return m.rest === 'turn' ? 'working run' : m.rest === 'done' || m.rest === 'friends' ? 'done' : 'idle'
     default:
       return m.mood
   }
@@ -372,12 +415,25 @@ const held = (m: RockyMood, now: number, rest: RockyMood['rest']): Change | unde
 // A call starts to work. A face the assistant set holds while it lasts, and so
 // does a worry: a call that succeeds ends that. The line is for after them, too.
 // A call of the main loop (`isMain`) tells of a turn whose start was missed.
-const workOn = (m: RockyMood, now: number, line: string, work: Work, isMain: boolean): Change | undefined => {
-  const rest = isMain || m.rest === 'turn' ? 'turn' : ''
+const workOn = (m: RockyMood, now: number, line: string, work: Work, isMain: boolean, command?: Call): Change | undefined => {
+  const rest = isMain || m.rest === 'turn' ? 'turn' : m.rest === 'friends' ? 'friends' : ''
   lastWords = line
+  running = command
+  if (command?.timed) command.timed.at = now
   return m.until > now && (m.says === true || m.mood === 'worry')
     ? held(m, now, rest)
     : { mood: 'working', detail: line, gen: m.gen, rest, work }
+}
+
+// The end of an answered turn, or of the last friend that worked on after it. A happy
+// face of the assistant cheers now, and gets the time for it; a worry holds.
+const cheered = (m: RockyMood, now: number): Change | undefined => {
+  if (m.says === true && m.until > now && (m.mood === 'worry' || m.mood === 'happy')) {
+    return m.mood === 'happy'
+      ? { ...showing(m), detail: m.detail || DONE, ttl: Math.max(m.until - now, HAPPY_MS), says: true, rest: 'done', atEnd: true }
+      : held(m, now, 'done')
+  }
+  return { mood: 'happy', detail: DONE, gen: m.gen + 1, rest: 'done', atEnd: true }
 }
 
 // A turn boundary: `gen` moves, the mood and its expiry do not.
@@ -658,21 +714,33 @@ const GIT_SUBCOMMANDS = [
   'reset', 'restore', 'revert', 'rm', 'show', 'stash', 'status', 'switch', 'tag', 'worktree',
 ]
 
+// The only words ever shown after the name of one of these tools (also after
+// `run`, which is left out). A script of any other name could be anything.
+const SCRIPT_TOOLS = ['npm', 'pnpm', 'yarn', 'bun', 'cargo', 'make', 'go']
+const SCRIPT_WORDS = ['test', 'build', 'install', 'lint', 'start', 'dev', 'check', 'format']
+
 // A line for the bubble, and what the call was if it is one Rocky reacts to the end of.
-type Shape = { line: string; kind?: Kind; runner?: string }
+// `timed` is the line of a command with room for a time, the longest first.
+type Shape = { line: string; timed?: readonly string[]; kind?: Kind; runner?: string }
+
+// The command word's name, or undefined where it is none that may be shown.
+// (A path is for the caller to judge.)
+const nameOf = (word: string) => {
+  // Judged on the whole word, before it is shortened for the bubble.
+  const raw = word.split('/').filter(part => part !== '').pop() ?? ''
+  const name = clean(raw)
+  return name === '' || WRAPPERS.includes(name.toLowerCase()) || sensitive(raw) ? undefined : name
+}
 
 const bashShape = (command: string, v: Verdict): Shape => {
   const text = command.replace(/^\s+/, '')
   const found = COMMAND_WORD.exec(text)
-  if (!found) return { line: 'run run' }
+  if (!found) return { line: 'run run', timed: ['run'] }
   // A script given by path is a file like any other: one in the work folder (or
   // one that cannot be placed) is not named.
-  if (found[0].includes('/') && inWork(found[0], v)) return { line: 'run run' }
-  // Judged on the whole word, before it is shortened for the bubble.
-  const raw = found[0].split('/').filter(part => part !== '').pop() ?? ''
-  const name = clean(raw)
+  const name = found[0].includes('/') && inWork(found[0], v) ? undefined : nameOf(found[0])
+  if (name === undefined) return { line: 'run run', timed: ['run'] }
   const lower = name.toLowerCase()
-  if (name === '' || WRAPPERS.includes(lower) || sensitive(raw)) return { line: 'run run' }
 
   // The plain words after the command word, up to the first one that is not.
   const after: string[] = []
@@ -691,18 +759,55 @@ const bashShape = (command: string, v: Verdict): Shape => {
     ((lower === 'go' || lower === 'cargo') && after[0] === 'test') ||
     (lower === 'claude' && after[0] === 'plugin' && after[1] === 'test') ||
     (lower === 'uv' && after[0] === 'run' && after.includes('pytest'))
-  if (isTest) return { line: `test test: ${name}`, kind: 'test', runner: lower }
+  const script = after[0] === 'run' ? after[1] : after[0]
+  if (SCRIPT_TOOLS.includes(lower) && script !== undefined && SCRIPT_WORDS.includes(script)) {
+    const once = `run: ${name} ${script}`
+    const line = `run ${once}`
+    return {
+      line: line.length > ROOM ? once : line,
+      timed: [once, `run: ${name}`],
+      ...(isTest && { kind: 'test', runner: lower }),
+    }
+  }
+  if (isTest) return { line: `test test: ${name}`, timed: [`test: ${name}`], kind: 'test', runner: lower }
+  const plain = { line: `run run: ${name}`, timed: [`run: ${name}`] }
   if (lower === 'git') {
     const sub = after[0]
-    if (sub === undefined) return { line: unclear ? `run run: ${name}` : 'git git' }
-    if (sub.startsWith('-')) return { line: 'git git' }
-    if (!GIT_SUBCOMMANDS.includes(sub)) return { line: 'git git' }
+    if (sub === undefined && unclear) return plain
+    // (a flag is not on the list either)
+    if (sub === undefined || !GIT_SUBCOMMANDS.includes(sub)) return { line: 'git git', timed: ['git'] }
     const line = `git git: ${sub}`
-    return { line: line.length > ROOM ? `git: ${sub}` : line, kind: sub === 'commit' ? 'commit' : sub === 'push' ? 'push' : undefined }
+    return { line: line.length > ROOM ? `git: ${sub}` : line, timed: [`git: ${sub}`, 'git'], kind: sub === 'commit' ? 'commit' : sub === 'push' ? 'push' : undefined }
   }
   // `gh pr merge`: only these literal words count
-  if (lower === 'gh' && after[0] === 'pr' && after[1] === 'merge') return { line: `run run: ${name}`, kind: 'merge' }
-  return { line: `run run: ${name}` }
+  if (lower === 'gh' && after[0] === 'pr' && after[1] === 'merge') return { ...plain, kind: 'merge' }
+  return plain
+}
+
+// What a question about a call is about, in a word or two, or '' where that is not
+// plain. For a command it is the name alone, as narrated, and only if there is
+// nothing else in it: "run ls?" must not stand beside `ls && rm -rf x`, nor beside
+// a script that somebody called ls. Never an argument, a path or a file.
+const MORE_THAN_ONE = /[;&|<>`$(){}\\\n\r]/
+// Nor is a command that runs outside the sandbox. (All this is for the question
+// alone: the working line says what runs, not what to agree to.)
+const NOT_PLAIN = /[^\x20-\x7e\t]/ // to JavaScript some of these are spaces, to the shell they are letters
+// Only well-known commands: a name that is not here may be a script, or a word that
+// starts something else. (That git or docker can do many things is known.)
+const NAMED = [
+  'rm', 'mv', 'cp', 'ln', 'mkdir', 'rmdir', 'touch', 'chmod', 'chown', 'ls', 'cat', 'grep', 'sed', 'curl', 'wget', 'tar', 'zip', 'unzip',
+  'git', 'gh', 'npm', 'pnpm', 'yarn', 'cargo', 'make', 'go', 'pip', 'brew', 'docker', 'kubectl', 'kill', 'pkill', 'killall', 'open', 'psql',
+  'sqlite3',
+]
+const needOf = (tool: string, input: unknown): string => {
+  if (tool === 'Read') return 'read'
+  if (tool === 'Edit' || tool === 'Write' || tool === 'NotebookEdit') return 'edit'
+  if (tool !== 'Bash' || typeof input !== 'object' || input === null || !('command' in input)) return ''
+  const { command } = input
+  if ('dangerouslyDisableSandbox' in input && input.dangerouslyDisableSandbox === true) return ''
+  if (typeof command !== 'string' || NOT_PLAIN.test(command) || MORE_THAN_ONE.test(command)) return ''
+  const word = COMMAND_WORD.exec(command.trim())?.[0]
+  return word !== undefined && NAMED.includes(word) ? `run ${word}` : ''
 }
 
 // What kind of work a call is, by its tool alone.
@@ -969,12 +1074,44 @@ const returnToPane = ($: Ticking) => {
 // when asked. A menu the person opened is no question.
 let waitsFor: RockyMood['waiting'] = ''
 let isBusy = false // or waiting: an idle event is still to come
+let isPermission = false // the question is about a call, not the sandbox or a worker
+let isCaughtUp = false // no question is open from before this load, whose call he would not know
+const unanswered = () => [...calls.values()].filter(call => call.need !== undefined)
+// Only a question that must be about one call says what for: the only one that has
+// asked, and asked before the question came up. An agent's call is never named, and
+// while an agent has one open, whatever it is, no other is.
+const needLine = () => {
+  const [call, other] = unanswered()
+  const isSure =
+    isPermission && isCaughtUp && call?.isPrompted === true && other === undefined && ![...calls.values()].some(c => c.agentId !== undefined)
+  const need = isSure ? call.need : ''
+  if (need === undefined || need === '') return YES_OR_NO
+  // A longer name has room without the verb.
+  return [need, need.replace(/^run /, '')].map(words => `need you: ${words}?`).find(line => line.length <= ROOM) ?? YES_OR_NO
+}
 const YES_OR_NO_ASKS: readonly unknown[] = ['permission prompt', 'sandbox request', 'worker request']
 let changes = 0 // events heard, so an answer that one overtook is dropped
-const hear = (state: SessionState | undefined) => {
+// Answers the call that has its yes by this news, if that is certain: it was the
+// only one that had asked, and its question was the last. Any other that asked may
+// have waited too, nobody knows how long, so it has no time.
+const hear = (state: SessionState | undefined): Call | undefined => {
+  const wasPermission = isPermission
   isBusy = state !== undefined && state.status !== 'idle'
   const isAsked = state?.status === 'waiting' && state.waitingFor !== 'dialog open'
+  isPermission = isAsked && state.waitingFor === 'permission prompt'
   waitsFor = !isAsked ? '' : YES_OR_NO_ASKS.includes(state.waitingFor) ? 'permission' : 'question'
+  const open = unanswered()
+  if (isPermission) for (const call of open) call.isPrompted = true
+  else if (wasPermission) for (const { timed } of open) if (timed) timed.isUnknown = true
+  if (state === undefined || state.status === 'waiting') return undefined
+  isCaughtUp = true
+  const [call, other] = open
+  const allowed = wasPermission && isBusy && call?.isPrompted === true && !call.isMixed && other === undefined ? call : undefined
+  for (const answered of open.filter(c => c.isPrompted)) {
+    answered.need = undefined
+    answered.isPrompted = false
+  }
+  return allowed
 }
 
 // Asked where an event may have been missed, or its write refused: when Rocky
@@ -992,8 +1129,10 @@ const lookAtState = async ($: Clocked, told?: SessionState) => {
       return { state: told }
     })
     const isNews = changes === before
+    const wasBusy = isBusy
     if (isNews) hear(state)
     const noTurn = isNews && state?.status === 'idle'
+    if (noTurn) settleSoon?.(wasBusy)
     await apply($, (m, now) => (noTurn && m.rest === 'turn' && turns === turn ? held(m, now, '') : undefined))
   } catch {
     // the next change tells
@@ -1061,6 +1200,49 @@ const syncFriends = async ($: Clocked, mutate: (reg: Friends, now: number) => Fr
   return before
 }
 
+// ---- an answered turn that waits for its friends ----
+// While friends work after an answered turn (`rest` is 'friends') he is not done.
+// The wait ends in one place, `endWait`: when the session has been idle for a while,
+// since it is busy as long as an agent runs. (Claude may start a turn for a friend's
+// result; then the end of that one decides.) He jumps only where all of it is known
+// to have gone well: he saw the wait begin, heard each friend end, and none was
+// stopped, broke or reported a problem. This load knows that; after a reload nobody does.
+type Wait = {
+  working: Set<string> // the ids whose end was not heard
+  isGood: boolean
+  last: string // the line of the friend that ended last
+}
+let wait: Wait | undefined
+const SETTLE_MS = 4000
+let settleSoon: ((isShown?: boolean) => void) | undefined // with the `$` of the session's start, as the tickers
+let isSettling = false // that time runs, and he is still shown at work
+
+// What he says meanwhile: the name of a friend is told if it is the only one and
+// has a plain one.
+const FRIENDS_WORK = 'friends still work'
+const friendLine = (type: string) => (type === 'friend' ? 'friend friend' : `friend: ${type}`)
+const friendsLine = (stored: unknown, count: number, now: number) => {
+  if (count === 0) return (isSettling && wait?.last) || FRIENDS_WORK
+  const [one, other] = Object.values(pruneFriends(stored, now)).filter(f => f.gone !== true)
+  const type = one && !other && count === 1 ? friendType(one.type) : 'friend'
+  return type === 'friend' ? FRIENDS_WORK : friendLine(type)
+}
+
+const endWait = async ($: Clocked) => {
+  if (!(await allowed($))) wait = undefined // sent away: what he misses now is not known
+  else if (!isBusy && (await read($, moodAtom)).rest === 'friends') {
+    const isGood = wait?.isGood === true && wait.working.size === 0
+    await syncFriends($, () => ({})) // an idle session has none
+    await apply($, (m, now) => {
+      if (m.rest !== 'friends' || isBusy) return undefined
+      if (isGood && !(m.mood === 'worry' && m.until > now)) return cheered(m, now)
+      return holdsTheBubble(m, now) ? held(m, now, 'done') : { mood: 'idle', detail: '', gen: m.gen, rest: 'done' }
+    })
+  }
+  if (isBusy && wait) wait.last = '' // it takes longer: something else is at work
+  isSettling = false
+}
+
 // One at a time: the count written is always from the latest set.
 let friendsChain: Promise<unknown> = Promise.resolve()
 const inFriendsChain = (work: () => Promise<unknown>) => {
@@ -1090,14 +1272,17 @@ const friendStarted = async ($: Clocked, agentId: string, type: string, cwd: str
     const why = await placeOf($, cwd)
     if (why === 'work' || why === 'unknown') return
   }
-  await syncFriends($, (reg, now) => {
-    if (reg[agentId]?.gone === true) {
+  let isNew = false
+  const before = await syncFriends($, (reg, now) => {
+    isNew = reg[agentId]?.gone !== true
+    if (!isNew) {
       // its end came first: this start is dropped
       const { [agentId]: late, ...rest } = reg
       return rest
     }
     return { ...reg, [agentId]: { at: now, type } }
   })
+  if (before !== undefined && isNew) wait?.working.add(agentId)
 }
 
 // A mood that is still showing and must not be replaced by a finished agent's: a
@@ -1106,7 +1291,12 @@ const holdsTheBubble = (m: RockyMood, now: number) =>
   m.until > now && (m.says === true || m.mood === 'worry' || m.mood === 'happy')
 
 // An agent ended: one fewer, and a mood for how its report says it went.
+let friendNod = '' // the line of the last good one
 const friendFinished = async ($: Clocked, agentId: string, reason: unknown, answer: unknown) => {
+  settleSoon?.()
+  const status = reason === 'answer' ? agentStatus(answer) : undefined
+  const isTrouble = reason !== 'answer' || (status !== undefined && status !== 'DONE')
+  if (wait && isTrouble) wait.isGood = false
   let type: string | undefined
   const before = await syncFriends($, (reg, now) => {
     const known = reg[agentId]
@@ -1118,13 +1308,20 @@ const friendFinished = async ($: Clocked, agentId: string, reason: unknown, answ
     // never seen to start (yet): a short-lived note, so a late start is dropped
     return { ...reg, [agentId]: { at: now, type: 'friend', gone: true } }
   })
-  if (before === undefined || type === undefined || reason !== 'answer') return
-  const status = agentStatus(answer)
+  if (before === undefined || type === undefined) return
+  if (wait) {
+    wait.working.delete(agentId)
+    wait.last = friendLine(type)
+  }
   if (status === undefined) return
   const out = agentOutcome(type, status)
-  await apply($, (m, now) =>
-    saidNo || holdsTheBubble(m, now) ? undefined : { mood: out.mood, detail: out.detail, gen: m.gen, ttl: out.ttl },
-  )
+  await apply($, (m, now) => {
+    // (A problem is not kept from the person by the nod for another friend.)
+    const isNod = isTrouble && !m.says && m.mood === 'happy' && m.detail === friendNod
+    if (saidNo || (holdsTheBubble(m, now) && !isNod)) return undefined
+    if (!isTrouble) friendNod = out.detail
+    return { mood: out.mood, detail: out.detail, gen: m.gen, ttl: out.ttl }
+  })
 }
 
 // A new session starts with no friends.
@@ -1230,6 +1427,16 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     withSessionStart = (restart, period) => startTicker($, restart, period)
+    let timer: { cancel: () => void } | undefined
+    settleSoon = (isShown = true) => {
+      if (isShown) isSettling = true
+      timer?.cancel()
+      timer = $.clock.after(SETTLE_MS, () => {
+        void inFriendsChain(() => endWait($))
+      })
+    }
+    wait = undefined // the friends of one that a reload cut are not known any more
+    settleSoon()
     // A new session may draw pictures again, and checks its work folder afresh.
     workChecked = undefined
     useImages = true
@@ -1345,6 +1552,7 @@ export const register: Register = (on, options) => {
       mainTurn = e.turnId
       isOver = false
       asked.clear()
+      dropAll(undefined)
       saidNo = false
     }
     if (!(await allowed($))) {
@@ -1363,6 +1571,7 @@ export const register: Register = (on, options) => {
       await apply($, m => {
         if (isOver || mainTurn !== e.turnId) return undefined
         lastWords = ''
+        running = undefined
         turns++
         return { mood: 'thinking', detail: '', gen: m.gen + 1, rest: 'turn' }
       })
@@ -1374,6 +1583,7 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     // A subagent's turn is its whole run: it ended. Observed only.
     if (e.agentId) {
+      dropAll(e.agentId)
       const done = await next(e)
       try {
         const id = e.agentId
@@ -1383,43 +1593,55 @@ export const register: Register = (on, options) => {
       }
       return done
     }
-    asked.clear()
+    // (An end that comes after the next turn's start takes nothing from that one.)
+    const isLate = mainTurn !== undefined && mainTurn !== e.turnId
     const no = saidNo
-    saidNo = false
+    if (!isLate) {
+      asked.clear()
+      dropAll(undefined)
+      running = undefined
+      saidNo = false
+    }
     if (mainTurn === e.turnId) isOver = true
     if (!(await allowed($))) {
       await standDown($).catch(quiet) // idempotent: closes a pane left open
       return next(e)
     }
     // The boundary first, so a call settling during the completion is late.
-    await bumpGen($)
+    if (!isLate) await bumpGen($)
     const done = await next(e)
 
     // A face the assistant set holds through the turn's end (the gen bump above
     // has already happened, and the late-settle guard rests on that). Only a turn
-    // that answered is a happy one, and not where a person's no was the last word.
-    // A happy face of the assistant cheers now, and gets the time for it. A working
-    // or thinking one ends: a tool in his hand says that Claude is still at it.
-    // (An end that comes after the next turn's start is not for that one.)
-    const rest = e.reason === 'answer' && !no ? 'done' : 'stopped'
-    const end = { answer: ['happy', ''], aborted: ['idle', ''], other: ['worry', 'worry: turn failed'] } as const
-    const [mood, detail] = end[e.reason === 'answer' || e.reason === 'aborted' ? e.reason : 'other']
-    await apply($, (m, now) => {
+    // that answered is a happy one, and not where a person's no was the last word,
+    // nor while a friend still works: he waits for the last (see Wait).
+    // A working or thinking face ends: a tool in his hand says that Claude is still at it.
+    const isAnswered = e.reason === 'answer' && !no
+    const end = { aborted: ['idle', ''], other: ['worry', 'worry: turn failed'] } as const
+    const [mood, detail] = end[e.reason === 'aborted' ? 'aborted' : 'other']
+    const write = async (friends?: Friends) => apply($, (m, now) => {
       if (mainTurn !== undefined && mainTurn !== e.turnId) return undefined
-      if (m.says === true && m.until > now && (m.mood === 'worry' || m.mood === 'happy')) {
-        return rest === 'done' && m.mood === 'happy'
-          ? { ...showing(m), ttl: Math.max(m.until - now, HAPPY_MS), says: true, rest, atEnd: true }
-          : held(m, now, rest)
+      const isWaiting = isAnswered && friendsAt(m, now) > 0
+      if (isWaiting) {
+        const working = Object.entries(pruneFriends(friends, now)).filter(([, f]) => f.gone !== true)
+        wait = { working: new Set(working.map(([id]) => id)), isGood: true, last: '' }
       }
-      if (no && mood !== 'worry') return { mood: 'thinking', detail: NOT_THAT, gen: m.gen + 1, ttl: HAPPY_MS, rest }
-      return { mood, detail, gen: m.gen + 1, rest, atEnd: mood === 'happy' }
+      if (isAnswered && !isWaiting) return cheered(m, now)
+      const rest = isWaiting ? 'friends' : 'stopped'
+      if (m.says === true && m.until > now && (m.mood === 'worry' || m.mood === 'happy')) return held(m, now, rest)
+      if (isWaiting) return { mood: 'idle', detail: '', gen: m.gen + 1, rest }
+      if (no && (e.reason === 'answer' || e.reason === 'aborted')) return { mood: 'thinking', detail: NOT_THAT, gen: m.gen + 1, ttl: HAPPY_MS, rest }
+      return { mood, detail, gen: m.gen + 1, rest }
     })
+    // In the friends' chain: those that have started are counted, and none ends in between.
+    await (isAnswered ? inFriendsChain(async () => write(await read($, friendsAtom))) : write())
 
     return done
   })
 
   // The assistant sets Rocky's face. This hook answers the call itself.
   on('tool.call', { tool: ROCKY_TOOL }, async ($, e) => {
+    drop(e.tool_use_id)
     if (!(await allowed($))) return { result: 'Rocky is not here.' } // no state written
     const { mood, line } = e
     if (!isMood(mood)) return { deny: `${ROCKY_TOOL_NAME}: mood must be one of happy, worry, thinking, working, idle` }
@@ -1438,11 +1660,21 @@ export const register: Register = (on, options) => {
 
   // The hook awaits nothing of Rocky's: his pre-write and post-write run beside
   // the call, and the result goes back exactly as `next` produced it.
+  // (Moved to the background, or interrupted: its end is not known.)
+  const isCutShort = (e: { run_in_background?: boolean }, ran: object) => {
+    const result: unknown = 'result' in ran ? ran.result : undefined
+    if (e.run_in_background === true) return true
+    if (typeof result !== 'object' || result === null) return false
+    return ('backgroundTaskId' in result && result.backgroundTaskId !== undefined) || ('interrupted' in result && result.interrupted === true)
+  }
   on('tool.call', async ($, e, next) => {
     if (!e.agentId) saidNo = false
     let gen: number | undefined
     let shape: Shape = { line: fallbackLine(e.tool) } // narrated from the input in the chain below
     const work = WORK_OF.get(e.tool) ?? 'run'
+    const id: unknown = e.tool_use_id ?? {}
+    const call: Call = { agentId: e.agentId, isPrompted: false }
+    calls.set(id, call)
     const pre = (async () => {
       const v = await verdict($)
       if (!v.ok) {
@@ -1452,16 +1684,17 @@ export const register: Register = (on, options) => {
         return
       }
       shape = narrate(e.tool, e, v)
+      if (shape.timed) call.timed = { line: shape.line, withTime: shape.timed, isUnknown: false }
       // Back from being sent away: the pane we closed opens again.
       returnToPane($)
       void ensureTicker($).catch(quiet)
       await apply($, (m, now) => {
         gen = m.gen
-        return saidNo ? undefined : workOn(m, now, shape.line, work, isBusy && !e.agentId)
+        return saidNo ? undefined : workOn(m, now, shape.line, work, isBusy && !e.agentId, call.timed && calls.get(id) === call ? call : undefined)
       })
     })().catch(quiet)
 
-    const ran = await next(e)
+    const ran = await next(e).finally(() => drop(id))
     const failed = 'deny' in ran ? ran.deny !== undefined : ran.isError === true
     // The dialog closes after the call it refused has settled, but before one it
     // allowed has run. (With two dialogs in a row, one that ran and failed under
@@ -1482,17 +1715,25 @@ export const register: Register = (on, options) => {
             return { mood: 'thinking', detail: NOT_THAT, gen: m.gen }
           }
           if (saidNo) return undefined
-          const outcome = outcomeFor(shape.kind, shape.runner, failed, text)
-          // a call that ended in words of its own is not what he does any more
-          if ((outcome || failed) && lastWords === shape.line) lastWords = ''
+          // "good" only for what is known to have gone well (a kind is only ever that of a command)
+          const isKnown = failed || (shape.kind !== undefined && e.tool === 'Bash' && !isCutShort(e, ran) && isDone(e.command, shape.kind))
+          const outcome = isKnown ? outcomeFor(shape.kind, shape.runner, failed, text) : undefined
+          // What he does now: the command that still runs beside the call that ended.
+          // (One that ended in words of its own is not what he does any more.)
+          const left = [...calls.values()].filter(c => c.timed?.at !== undefined).at(-1)
+          if ((left || outcome || failed) && lastWords === shape.line) {
+            lastWords = left?.timed?.line ?? ''
+            running = left
+          }
           if (outcome) return { ...outcome, gen: m.gen }
           if (failed) return { mood: 'worry', detail: failedLine(e.tool), gen: m.gen }
           // the assistant's own face is not undone by a call that ends
           if (m.says === true && m.until > now) return undefined
           // a worry is over once a call ran
-          if (m.mood !== 'worry' && m.mood !== 'thinking') return undefined
+          const back = running?.timed?.line === lastWords ? running.timed : undefined
+          if (m.mood !== 'worry' && m.mood !== 'thinking' && !(back && m.detail === shape.line)) return undefined
           if (lastWords === '' || lastWords === NOT_THAT) lastWords = shape.line
-          return { mood: 'working', detail: shape.line, gen: m.gen, work }
+          return { mood: 'working', detail: back?.line ?? shape.line, gen: m.gen, work: back ? 'run' : work }
         })
       })
       .catch(quiet)
@@ -1577,7 +1818,18 @@ export const register: Register = (on, options) => {
     // Nothing here may throw before `return r`: the verdict goes back untouched.
     try {
       // (not Rocky's own tool: it answers itself, so nothing would take its id out)
-      if (e.tool !== ROCKY_TOOL && e.tool_use_id && isPersonAsk(r?.decision, e.approver)) asked.add(e.tool_use_id)
+      if (e.tool !== ROCKY_TOOL && e.tool_use_id) {
+        if (isPersonAsk(r?.decision, e.approver)) asked.add(e.tool_use_id)
+      }
+      if (e.tool_use_id && r?.decision === 'ask') {
+        // One whose start he did not hear, or his own tool's, makes the question unclear.
+        const known = e.tool === ROCKY_TOOL ? undefined : calls.get(e.tool_use_id)
+        const call = known ?? { agentId: e.agentId, isPrompted: false }
+        call.need = known ? needOf(e.tool, e.input) : ''
+        if (!known) calls.set(e.tool_use_id, call)
+        const open = unanswered()
+        if (open.length > 1) for (const one of open) one.isMixed = true
+      }
     } catch {
       // Rocky's note is not worth the verdict
     }
@@ -1589,14 +1841,17 @@ export const register: Register = (on, options) => {
   on('session.state', ($, e, next) => {
     const was = waitsFor
     changes++
-    hear(e)
+    if (e.status === 'idle') settleSoon?.(isBusy)
+    const allowed = hear(e)
     if (was !== waitsFor) {
       const goesOn = was !== '' && e.status === 'busy'
-      void apply($, m =>
-        goesOn && !m.says && (m.mood === 'working' || m.mood === 'thinking')
+      void apply($, (m, now) => {
+        // It has its yes (a no ends the call first): it runs from now on.
+        if (allowed?.timed) Object.assign(allowed.timed, { at: now, isUnknown: false })
+        return goesOn && !m.says && (m.mood === 'working' || m.mood === 'thinking')
           ? showing(m)
-          : undefined,
-      ).catch(quiet)
+          : undefined
+      }).catch(quiet)
     }
     if (e.status === 'idle') void lookAtState($, e)
     return next(e)
@@ -1613,7 +1868,10 @@ export const register: Register = (on, options) => {
     const stored = await read($, moodAtom)
     const frame = await read($, frameAtom)
     const fallback = await read($, fallbackAtom)
-    const m = shownMood(stored, frame.now)
+    const m = shownMood(stored, frame.now, stored.rest === 'friends' ? await read($, friendsAtom) : undefined)
+    const line = lineAt(m, frame.now)
+    // The colour of Claude Code's own permission prompts, for frame and words; the words say it too.
+    const tint = m.mood === 'waiting' ? { color: 'permission' as const } : {}
 
     // Blank rows above center the bubble and the figure in a pane that is taller.
     const spacer = (rows: number) =>
@@ -1629,7 +1887,7 @@ export const register: Register = (on, options) => {
         // The bubble below and the helper get their mood from this one draw.
         const cell = await read($, { plugin: 'engine', key: 'cellPixels' }).catch(() => undefined)
         const pose = poseOf(m)
-        const change = `${pose} ${lineFor(m)}` // what is seen, so that nothing else wakes the helper
+        const change = `${pose} ${lineFor(m)}` // what is seen, but for the time, so that nothing else wakes the helper
         // The person may have closed the pane during this draw, or a newer draw took its place.
         if (!closed && !next.signal.aborted) wantLive({ mood: pose, change, size: pictureSize(box, cell) })
       }
@@ -1639,11 +1897,11 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="column">
           {spacer(3 + box.rows)}
-          {bubble(lineFor(m), columns, margin + Math.floor(box.columns / 2)).map((row, i) => (
-            <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'}>{row}</Text>
+          {bubble(line, columns, margin + Math.floor(box.columns / 2)).map((row, i) => (
+            <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'} {...tint}>{row}</Text>
           ))}
           <Box marginLeft={margin}>
-            <Image key={IMAGE_KEY} source={source} columns={box.columns} rows={box.rows} alt={lineFor(m)} />
+            <Image key={IMAGE_KEY} source={source} columns={box.columns} rows={box.rows} alt={line} />
           </Box>
         </Box>
       )
@@ -1655,8 +1913,8 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         {spacer(BLOCK_ROWS)}
-        {bubble(lineFor(m), columns, center).map((row, i) => (
-          <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'}>{row}</Text>
+        {bubble(line, columns, center).map((row, i) => (
+          <Text key={`b${i}`} mono wrap="truncate" dimColor={m.mood === 'idle'} {...tint}>{row}</Text>
         ))}
         {art.map((row, i) => (
           <Text key={`a${i}`} mono wrap="truncate">{row || ' '}</Text>

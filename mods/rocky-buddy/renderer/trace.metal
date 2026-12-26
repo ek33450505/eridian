@@ -26,16 +26,15 @@ struct Uniforms {
   float4 keyDirection, keyColor;
   float focalLength, aperture, focusDistance;
   uint frame, samples, width, height;
-  uint hammer;  // which instance it is
 };
 
 // What `trace` leaves for `resolve`: averages over the samples of a pixel.
 struct TracedPixel {
-  half4 light;    // rgb, multiplied by coverage; coverage
-  half4 surface;  // the colour and the coverage it would have in even light
-  half4 normal;   // xyz, distance from the camera
-  float variance; // of the light's average brightness
-  float hammer;   // how much of the pixel shows the hammer stone
+  half4 light;       // rgb, multiplied by coverage; coverage
+  half4 surface;     // the colour and the coverage it would have in even light
+  half4 normal;      // xyz, distance from the camera
+  float variance;    // of the light's average brightness
+  float floorLight;  // how much brighter it would be on a white floor
 };
 
 using SceneIntersector = intersector<triangle_data, instancing>;
@@ -59,6 +58,12 @@ constant float3 oldCopperColor = float3(0.085, 0.290, 0.215);
 constant float3 brightnessWeights = float3(0.3, 0.6, 0.1);
 constant float3 outlineColor = float3(2.6, 3.2, 3.9);
 constant float3 groundColor = float3(0.135, 0.108, 0.085);
+// The soft light of the surroundings on a loose stone where the key light does not reach it. It is neutral and has no
+// strip light, unlike `environment`: that would give a dark stone a blue, wet rim.
+constant float shadeLight = 0.70;
+// How bright a white floor is in the open, and how much of it his own stones get.
+constant float whiteFloor = 0.9;
+constant float bodyFloorShare = 0.08;
 
 // MARK: Random numbers
 
@@ -299,8 +304,9 @@ struct Path {
   float3 origin, direction;
   float4 surface;  // of the first thing it hits, see TracedPixel
   float4 normal;
-  float hammer;    // whether that is the hammer stone
+  float fill;         // how much of `shadeLight` that gets: 0 if it is no loose stone or not in the shade
   float3 light;       // already multiplied by alpha
+  float floorLight;   // see TracedPixel
   float3 throughput;  // how much of the light it finds next still reaches the camera
   float distance;
   float alpha;
@@ -316,7 +322,7 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
   float3 direction = path.direction;
   auto hit = nearest.intersect(ray(path.origin, direction, rayStart, 60), scene.stones);
   bool isStone = hit.type != intersection_type::none;
-  float toGround = direction.y < -1e-4 ? -path.origin.y / direction.y : 1e9;
+  float toGround = direction.y < -1e-4 ? -path.origin.y / direction.y : -1;
 
   if (toGround > rayStart && (!isStone || toGround < hit.distance)) {
     float3 position = path.origin + direction * toGround;
@@ -333,13 +339,19 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
       return false;
     }
     float reach = 1 - smoothstep(2.0, 5.0, radius);
+    float floorShare = max(path.fill, bodyFloorShare);
     if (reach > 0) {
       path.light += path.throughput * groundLight(scene, random, position, openness) * reach;
+      floorShare *= mix(1, openness, reach);
     }
+    // The limit keeps a single lucky path from showing up as a bright dot on a light terminal.
+    path.floorLight += min(dot(path.throughput, brightnessWeights), 0.5f) * whiteFloor * floorShare;
     return false;
   }
   if (!isStone) {
-    if (path.bounce > 0) path.light += path.throughput * environment(direction, u);
+    // Only loose stones in the shade get light from the sky. His body and what the key light reaches are balanced
+    // without it, and would turn pale and flat.
+    if (path.fill > 0) path.light += path.throughput * shadeLight * path.fill;
     return false;
   }
 
@@ -352,13 +364,16 @@ static bool advancePath(thread const Scene &scene, thread Random &random, thread
   if (path.bounce == 0) {
     path.surface = float4(surface.albedo, 1);
     path.normal = float4(surface.normal, hit.distance);
-    path.hammer = hit.instance_id == u.hammer ? 1 : 0;
   }
   float3 view = -direction;
   path.origin += direction * hit.distance + surface.faceNormal * 0.0008;
-  path.light += path.throughput
-      * directLight(
-          scene, surface, path.origin, view, keyLightDirection(u, random.next2()), u.keyColor.rgb);
+  float3 key = directLight(
+      scene, surface, path.origin, view, keyLightDirection(u, random.next2()), u.keyColor.rgb);
+  path.light += path.throughput * key;
+  if (path.bounce == 0 && !scene.instances[hit.instance_id].isGraded && all(key == 0)) {
+    // Less on the sides that face away from the key light, so the stone keeps its shape.
+    path.fill = 0.5 + 0.5 * dot(surface.normal, u.keyDirection.xyz);
+  }
   // Every second sample is enough for a light this faint, so it counts double there.
   if (path.bounce == 0 && random.sample % 2 == 0) {
     path.light += path.throughput
@@ -425,7 +440,8 @@ static Path cameraPath(constant Uniforms &u, uint2 pixel, thread Random &random)
   float lensAngle = 2 * pi * x.y;
   float3 origin = u.eye.xyz + u.right.xyz * (lensRadius * cos(lensAngle))
       + u.up.xyz * (lensRadius * sin(lensAngle));
-  return Path{origin, normalize(focus - origin), float4(0), float4(0), 0, float3(0), float3(1), 0, 0, 0};
+  return Path{
+      origin, normalize(focus - origin), float4(0), float4(0), 0, float3(0), 0, float3(1), 0, 0, 0};
 }
 
 kernel void trace(
@@ -443,7 +459,7 @@ kernel void trace(
   uint probes = max(8u, u.samples / 4);
 
   float4 light = 0, surface = 0, normal = 0;
-  float squares = 0, hammer = 0;
+  float squares = 0, floorLight = 0;
   uint done = 0;
   Random random{seed, 0, 0};
   Path path = cameraPath(u, pixel, random);
@@ -456,7 +472,7 @@ kernel void trace(
     light += seen;
     surface += path.surface;
     normal += path.normal;
-    hammer += path.hammer;
+    floorLight += path.floorLight;
     float brightness = dot(seen.rgb, brightnessWeights);
     squares += brightness * brightness;
     done++;
@@ -471,7 +487,7 @@ kernel void trace(
   float mean = dot(light.rgb, brightnessWeights) * share;
   traced[pixel.y * u.width + pixel.x] = TracedPixel{
       half4(light * share), half4(surface * share), half4(normal * share),
-      max(0.f, squares * share - mean * mean) * share, hammer * share};
+      max(0.f, squares * share - mean * mean) * share, floorLight * share};
 }
 
 // MARK: Noise filter
@@ -479,6 +495,10 @@ kernel void trace(
 // Averages a pixel with neighbours that show the same surface. It works on the light alone, with the stone's
 // own colour divided out, so texture and stains stay sharp. How different a neighbour's light may be depends on
 // how noisy both are: shadow edges stay, and a picture with many samples is hardly filtered at all.
+//
+// The terminal behind the picture is the floor he stands on, and only the picture's alpha knows how bright that is.
+// So what a white floor would add to a stone becomes transparency: a white terminal adds all of it, a dark one
+// next to nothing.
 kernel void resolve(
     uint2 pixel [[thread_position_in_grid]],
     constant Uniforms &u [[buffer(0)]],
@@ -488,6 +508,7 @@ kernel void resolve(
   const device TracedPixel &center = traced[pixel.y * u.width + pixel.x];
   float4 surface = float4(center.surface);
   float4 result = 0;
+  float floorLight = 0;
   if (surface.a > 0) {
     float4 unlit = max(surface, 0.002);
     float4 light = float4(center.light) / unlit;
@@ -495,6 +516,7 @@ kernel void resolve(
     float scale = dot(unlit.rgb, brightnessWeights);
     float variance = center.variance / (scale * scale);
     float4 sum = light;
+    floorLight = center.floorLight / scale;
     float weights = 1;
     for (int y = -radius; y <= radius; y++) {
       for (int x = -radius; x <= radius; x++) {
@@ -515,6 +537,7 @@ kernel void resolve(
             + 0.5 * change * change / (variance + otherVariance + 1e-6) + 0.1 * (x * x + y * y);
         float weight = exp(-cost);
         sum += otherLight * weight;
+        floorLight += other.floorLight / otherScale * weight;
         weights += weight;
       }
     }
@@ -523,12 +546,17 @@ kernel void resolve(
     float shade = exp(-dot(result.rgb, brightnessWeights) / 0.10);
     result.rgb += 0.05 * shade;
     result *= surface;
-    // The hammer is so dark that its own colour swallows that, so it gets some more.
-    result.rgb += 0.045 * shade * center.hammer;
+    floorLight *= scale / weights;
   }
 
-  float3 color = result.a > 0.002 ? result.rgb / result.a : 0;
-  color = encodeSRGB(filmCurve(color * 1.35));
+  float3 color = 0;
+  if (result.a > 0.002) {
+    float3 onBlack = encodeSRGB(filmCurve(result.rgb / result.a * 1.35));
+    float3 onWhite = encodeSRGB(filmCurve((result.rgb + floorLight) / result.a * 1.35));
+    float added = saturate(dot(onWhite - onBlack, brightnessWeights));
+    color = saturate(onBlack / (1 - added));
+    result.a *= 1 - added;
+  }
   picture[pixel.y * u.width + pixel.x] =
       uchar4(uchar3(color * 255 + 0.5), uchar(saturate(result.a) * 255 + 0.5));
 }

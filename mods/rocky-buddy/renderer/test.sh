@@ -334,8 +334,12 @@ has_size "$frames/0.rgba" $((128 * 96 * 4)) || fail "a frame has $(size_of "$fra
 pass "frame files have the right size and a picture"
 
 no_hand_is_up || fail "his hands are up before he is happy"
-echo "mood happy" >&3
-within 20 hands_are_up || fail "he does not raise his hands when he is happy"
+# He has carved nothing, so both hands are up only for a third of a second. A busy Mac may miss that once.
+cheers() {
+  printf 'mood idle\nmood happy\n' >&3
+  within 2 hands_are_up
+}
+cheers || cheers || cheers || cheers || fail "he does not raise his hands when he is happy"
 echo "mood idle" >&3
 within 20 no_hand_is_up || fail "his hands stay up"
 within 20 no_hand_is_out || fail "his hands are out before he waits"
@@ -359,11 +363,11 @@ ask_stats
 rate="$(frame_rate 11)"
 [[ $rate -le 60 && ($rate -ge 35 || $rate -ge $((most / 2))) ]] ||
   fail "$rate frames in ten seconds at 5 fps, and $most at 30"
-# He crouches and hops into the top of the picture within 4 frames. If he moved 0.1 s a frame it took 8.
-printf 'fps 2\nmood happy\n' >&3
+# He holds out both hands within 3 frames and keeps them there. If he moved 0.1 s a frame it took 8.
+printf 'fps 2\nmood waiting\n' >&3
 ask_stats
 before="$(count_frames)"
-within 20 hands_are_up || fail "he does not raise his hands at 2 fps"
+within 20 hands_are_out || fail "he does not hold out his hands at 2 fps"
 count=$(($(count_frames) - before))
 [[ $count -le 6 ]] || fail "he moves in slow motion at 2 fps: $count frames"
 printf 'fps 30\nmood idle\n' >&3
@@ -619,9 +623,11 @@ expect("stage 0 is another stone: \(digest)", digest == "1f646838b0200ca9b44b130
 
 expect("stage 0 has fresh cuts", stages[0].freshness.allSatisfy { $0 == 0 })
 
-/// The average colour of a stage alone in the light, seen from its front.
 let tracer = try Tracer(
   asset: asset, shaderPath: CommandLine.arguments[2], width: 128, height: 113, samples: 64)
+/// A stone's alpha tells how much light a white floor would add to it. It hardly ever falls below this.
+let solid: UInt8 = 230
+/// The average colour of a stage alone in the light, seen from its front.
 func color(of stage: Int) throws -> Vec3 {
   let toFront = float3x3(Camera.right, Camera.up, -Camera.forward) * StarPose.axes.transpose
   var parts = Rig().parts()
@@ -631,7 +637,7 @@ func color(of stage: Int) throws -> Vec3 {
     position: Camera.eye + Camera.forward * 2.5 - toFront * StarPose.center)
   let picture = try tracer.render(parts, frame: 0)
   var (sum, count) = (Vec3.zero, Float(0))
-  for at in stride(from: 0, to: picture.count, by: 4) where picture[at + 3] == 255 {
+  for at in stride(from: 0, to: picture.count, by: 4) where picture[at + 3] >= solid {
     sum += Vec3(Float(picture[at]), Float(picture[at + 1]), Float(picture[at + 2]))
     count += 1
   }
@@ -706,7 +712,7 @@ func softness(at distance: Float) throws -> Float {
   let alphas = (170 - reach..<170 + reach).flatMap { y in (192 - reach..<192 + reach).map { (y * 384 + $0) * 4 + 3 } }
     .filter { picture[$0] > empty[$0] + 8 }.map { picture[$0] }
   // The soft pixels around it, compared to how wide it is.
-  return Float(alphas.filter { $0 < 243 }.count) / Float(alphas.filter { $0 >= 243 }.count).squareRoot()
+  return Float(alphas.filter { $0 < 220 }.count) / Float(alphas.filter { $0 >= 220 }.count).squareRoot()
 }
 let (near, far) = (try softness(at: 6.2), try softness(at: 7.25))
 if isVerbose { print("softness", near, far) }
@@ -724,7 +730,7 @@ for _ in 0..<4 {
   without[Rig.hammerPart].position.y = -50
   let (with, empty) = (Array(try whole.render(parts, frame: 0)), Array(try whole.render(without, frame: 0)))
   // Only where it stands before nothing but the ground.
-  for at in stride(from: 0, to: with.count, by: 4) where with[at + 3] == 255 && empty[at + 3] < 235 {
+  for at in stride(from: 0, to: with.count, by: 4) where with[at + 3] >= solid && empty[at + 3] < 200 {
     shades.append(0.21 * Float(with[at]) + 0.72 * Float(with[at + 1]) + 0.07 * Float(with[at + 2]))
   }
 }
@@ -732,6 +738,36 @@ shades.sort()
 if isVerbose { print("hammer", shades.count, shades[shades.count / 20], shades[shades.count / 4], shades[shades.count / 2]) }
 expect("only \(shades.count) pixels of the hammer", shades.count > 600)
 expect("the hammer's shadow is \(shades[shades.count / 4]) bright", shades[shades.count / 4] > 10)
+
+// A pebble in his shadow gets light from around it, more on a light terminal, and is still darker than in the light.
+func pebble(isShaded: Bool) throws -> (light: Float, dark: Float) {
+  let all = Rig().parts()
+  let place = all[Rig.litterParts.lowerBound]
+  var parts = all
+  for i in parts.indices { parts[i].position.y = -50 }
+  // The shell between it and the key light, outside the picture's middle where the pebble is.
+  if isShaded {
+    parts[0].position = place.position + 3 * normalize(Camera.right * -0.66 + Vec3(0, 0.88, 0) - Camera.forward * 0.34)
+  }
+  let empty = Array(try whole.render(parts, frame: 0))
+  parts[Rig.litterParts.lowerBound] = place
+  let picture = Array(try whole.render(parts, frame: 0))
+  let at = stride(from: 0, to: picture.count, by: 4).filter { picture[$0 + 3] >= solid && empty[$0 + 3] < 200 }
+  expect("only \(at.count) pixels of the pebble", at.count > 25)
+  func brightness(on background: Float) -> Float {
+    at.reduce(0) { sum, at in
+      let color = 0.21 * Float(picture[at]) + 0.72 * Float(picture[at + 1]) + 0.07 * Float(picture[at + 2])
+      let alpha = Float(picture[at + 3]) / 255
+      return sum + color * alpha + background * (1 - alpha)
+    } / Float(max(1, at.count))
+  }
+  return (brightness(on: 255), brightness(on: 38))
+}
+let (lit, shaded) = (try pebble(isShaded: false), try pebble(isShaded: true))
+if isVerbose { print("pebble", lit, shaded) }
+expect("on light a pebble falls from \(lit.light) to \(shaded.light) in the shadow", (0.45...0.75).contains(shaded.light / lit.light))
+expect("on dark a pebble falls from \(lit.dark) to \(shaded.dark) in the shadow", (0.36...0.70).contains(shaded.dark / lit.dark))
+expect("a light floor adds only \(shaded.light - shaded.dark) to a pebble in the shadow", shaded.light - shaded.dark > 6)
 exit(failed ? 1 : 0)
 SWIFT
 sources=()
@@ -784,6 +820,16 @@ let outlines: [[Vec3]] = (0...MeshSlot.lastStage).map { stage in
   }
 }
 
+/// The same for the hammer stone.
+let hammerPoints: [Vec3] = {
+  let points = allPoints(of: MeshSlot.hammerStone)
+  return (0..<150).map { i in
+    let (y, angle) = (1 - (Float(i) + 0.5) / 75, Float(i) * 2.39996)
+    let direction = Vec3(cos(angle) * (1 - y * y).squareRoot(), y, sin(angle) * (1 - y * y).squareRoot())
+    return points.max { dot($0, direction) < dot($1, direction) }!
+  }
+}()
+
 /// How far a point is outside one of his stones, about; negative inside. The long stones have blunt ends.
 func gap(_ part: Part, _ point: Vec3) -> Float {
   let half = stoneHalfSizes[part.mesh]
@@ -811,6 +857,10 @@ struct Watch {
   var (upSince, kindSince): (Float, Float) = (-9, 0)
   /// Every kind of work he showed, and how long.
   var kinds: [(kind: Mood, time: Float)] = []
+  /// When the hammer last came down fast.
+  private var fallTime: Float = 0
+  /// How long the hammer has not moved.
+  var hammerStill: Float = 9
   private var lastWay: Float = 0
   /// The last moves of the stone and of the left hand.
   private var lastMoves = (stone: Vec3.zero, hand: Vec3.zero)
@@ -878,12 +928,26 @@ struct Watch {
       note(rig.mood == .happy ? "cheer-jerk" : "hand-jerk", distance(moves.hand, lastMoves.hand))
     }
     lastMoves = moves
+    let hammer = parts[Rig.hammerPart]
+    let turned = degrees(hammer.rotation, last[Rig.hammerPart].rotation)
+    let hammerWay = distance(hammer.position, last[Rig.hammerPart].position)
+    // One that lay still does not jump into his hand.
+    if hammerStill > 0 { note("hammer-start", hammerWay) }
+    hammerStill = hammerWay < 1e-5 && turned < 0.05 ? hammerStill + 1 / Rig.stepsPerSecond : 0
+    note("hammer-jump", hammerWay)
+    note("hammer-spin", turned)
+    // Only the edge it stands on is in the ground.
+    let isLow = hammer.position.y < 0.5
+    if isLow { note("hammer-sunk", -hammerPoints.map { hammer.position.y + dot($0, hammer.rotation.transpose.columns.1) }.min()!) }
     note("stones", Float(abs(parts.filter { $0.limb == 9 }.count - 2)))
 
-    // The stage follows from the hard blows alone, and only an edit has those.
+    // The stage follows from the hard blows alone, and only an edit has those. Such a blow hits the stone while the
+    // hammer is still coming down, not when it has already come to rest on it.
+    if last[Rig.hammerPart].position.y - hammer.position.y > 0.02 { fallTime = time }
     if isHit {
       hits.append((time, way))
       if way > 0.0185 {
+        note("late-hit", time - fallTime)
         blows += 1
         expect("a hard blow in \(rig.kind)", rig.kind == .edit)
       }
@@ -943,6 +1007,10 @@ struct Watch {
     }
     let shell = ShellSpace(position: parts[0].position, rotation: parts[0].rotation)
     let sunk = points.map { shell.depth(of: $0) }.max()!
+    if rig.isHammerFalling {
+      let depth = hammerPoints.map { shell.depth(of: hammer.position + hammer.rotation * $0) }.max()!
+      note("hammer-in-shell", depth)
+    }
     note(!rig.isPerched ? (stage == 0 ? "rough-in-shell" : "in-shell") : stage == 0 ? "rough-on-shell" : "on-shell", sunk)
     if rig.isPerched { note("gap", -sunk) }
     // The hands themselves may touch it.
@@ -954,7 +1022,9 @@ struct Watch {
   /// Whether he does what this mood is about, some seconds after it came.
   func isAtIt(_ mood: Mood) -> String? {
     let isDown = !rig.isCarrying && distance(stone, rig.stoneRest) < 0.03
-    let isHammerDown = distance(hammer, Watch.hammerRest) < 0.001
+    // It stands where he put it, or it lies there after he dropped it.
+    let lies = abs(last[Rig.hammerPart].rotation.columns.1.y) < 0.02 && hammer.y < 0.13
+    let isHammerDown = hammerStill > 0.1 && (distance(hammer, Watch.hammerRest) < 0.001 || lies)
     // On his shell with no hand at it, and both hands on the ground.
     let isUp = rig.isPerched && !rig.isCarrying && stone.y > 1.9 && left.y < 0.45 && right.y < 0.45
     let isStill = isDown || rig.isPerched && !rig.isCarrying
@@ -963,8 +1033,9 @@ struct Watch {
     case .idle: return isDown && isHammerDown ? nil : "the stones are not in their places"
     case .waiting:
       let areOpen = left.x < -0.95 && right.x > 0.95 && left.y > 1.2 && right.y > 1.1
-      return isStill && isHammerDown && areOpen ? nil : "he does not ask with both hands empty"
-    case .thinking, .worry:
+      return isStill && (isHammerDown || rig.isHammerFalling) && areOpen ? nil : "he does not ask with both hands empty"
+    case .thinking: return isDown && isHammerDown ? nil : "the stones are not on the ground"
+    case .worry:
       return isStill && isHammerDown ? nil : "the stones are not in their places"
     case .nod: return isStill || isClose ? nil : "the stone is somewhere"
     case .done, .happy: return isUp && isHammerDown ? nil : "the stone is not on his shell"
@@ -992,6 +1063,35 @@ struct Watch {
       }
     }
     return Float(open.count) / Float(outlines[stage].count)
+  }
+}
+
+extension Watch {
+  /// How much of a forearm and its hand the camera sees, from 0 to 1. `arm` is 0 for the right one.
+  static func visibleForearm(_ parts: [Part], arm: Int) -> Float {
+    let first = 1 + arm * 9 + 1  // the forearm; the knuckle and the fingers follow
+    let shell = ShellSpace(position: parts[0].position, rotation: parts[0].rotation)
+    let mine = first..<first + 8
+    var (open, count) = (0, 0)
+    for i in [first, first + 1] {
+      let (half, axes) = (stoneHalfSizes[parts[i].mesh], parts[i].rotation.columns)
+      for along in stride(from: Float(-0.7), through: 0.9, by: 0.2) {
+        for side in 0..<6 {
+          let angle = Float(side) * .pi / 3
+          let out = axes.0 * half.x * cos(angle) + axes.2 * half.z * sin(angle)
+          let toCamera = normalize(Camera.eye - parts[i].position)
+          guard dot(out, toCamera) > 0 else { continue }
+          let start = parts[i].position + axes.1 * half.y * along + out
+          count += 1
+          let isHidden = (2...60).contains { k in
+            let p = start + toCamera * Float(k) * 0.05
+            return shell.depth(of: p) > 0 || parts.indices.contains { $0 > 0 && !mine.contains($0) && $0 <= Rig.hammerPart && gap(parts[$0], p) < 0 }
+          }
+          if !isHidden { open += 1 }
+        }
+      }
+    }
+    return Float(open) / Float(count)
   }
 }
 
@@ -1057,6 +1157,12 @@ struct Show {
   }
 }
 
+/// Where a point is in a picture 192 wide.
+func seen(_ p: Vec3) -> SIMD2<Float> {
+  let offset = p - Camera.eye
+  return SIMD2(dot(offset, Camera.right), dot(offset, Camera.up)) * (85 / tan(Camera.fieldOfView / 2) / dot(offset, Camera.forward))
+}
+
 /// All watches together.
 var worst: [String: (value: Float, where: String)] = [:]
 var swapViews: [(name: String, before: [Part], after: [Part])] = []
@@ -1102,7 +1208,7 @@ expect("\(carving.blows) hard blows on a stone that is finished after 20", carvi
 collect(carving, "carving")
 let star = stages.last!
 
-// Good news lifts the stone at every stage, and then he puts it on his shell. That needs no jump when there is no
+// Good news lifts the stone at every stage when he has carved something, and then he puts it on his shell. That needs no jump when there is no
 // news.
 for (stage, start) in stages.enumerated() {
   var watch = start
@@ -1112,7 +1218,7 @@ for (stage, start) in stages.enumerated() {
     watch.show(.happy, 0.1)
     highest = max(highest, watch.stone.y)
   }
-  expect("good news lifts stage \(stage) to \(highest)", highest > 2.2)
+  expect("good news lifts stage \(stage) to \(highest)", stage == 0 || highest > 2.2)
   watch.show(.happy, 4)
   expect("after good news at stage \(stage): \(watch.isAtIt(.happy) ?? "")", watch.isAtIt(.happy) == nil)
   watch.show(.done, 6)
@@ -1300,29 +1406,35 @@ for (i, (watch, late, count)) in hasty.enumerated() {
   expect("hasty work \(i): no blow for the edits", !watch.kinds.contains { $0.kind == .edit } || watch.hits.contains { $0.size > 0.0185 } || watch.stage == 5)
 }
 
-// A command can run for ten minutes: he keeps the hammer, gives a sign of life now and then, and never repeats it.
+// A command can run for ten minutes: he knocks on the stone at an easy, uneven pace, much softer than when he carves,
+// and whoever looks at him for a second sees that he moves.
 var command = Watch()
 command.show(.run, 4)
-var signs: [Float] = []
-var (pose, calm) = (command.last, 0)
-for _ in 0..<600 {
-  command.show(.run, 1)
+var windows: [[Part]] = []
+for _ in 0..<(600 * 10) {
+  command.show(.run, 0.1)
   if let error = command.isAtIt(.run) { expect("a command at \(command.time) s: \(error)", false) }
-  let move = zip(command.last, pose).map { distance($0.position, $1.position) }.max()!
-  note("lively-command", move, "\(command.time) s")
-  calm += move < 0.06 ? 1 : 0
-  pose = command.last
+  windows.append(command.last)
 }
-expect("only \(calm) of 600 s are calm", calm > 330)
-if isVerbose { print("calm seconds", calm, "taps", command.hits.count) }
-let taps = command.hits.map(\.time)
-let pauses = zip(taps.dropFirst(), taps).map { $0 - $1 }
-expect("\(taps.count) taps in ten minutes", (25...90).contains(taps.count))
+let glances = (0..<windows.count - 10).map { at in
+  // The hammer or the hand, in the picture: how far apart it is within that second.
+  let places = windows[at...at + 10].map { seen($0[Rig.hammerPart].position) }
+  return places.map { a in places.map { distance(a, $0) }.max()! }.max()!
+}
+let still = glances.min()!
+if isVerbose { print("least move in a second", still, "usual", glances.sorted()[glances.count / 2]) }
+expect("within a second his hammer moves only \(still) pixels", still > 1.2)
+let knocks = command.hits.map(\.time)
+let pauses = zip(knocks.dropFirst(), knocks).map { $0 - $1 }
 let (shortest, longest) = (pauses.min() ?? 0, pauses.max() ?? 0)
-expect("the taps come every \(shortest) to \(longest) s", longest > 1.6 * shortest)
+if isVerbose { print("knocks", knocks.count, shortest, longest, "size", command.hits.map(\.size).max()!) }
+expect("the knocks come every \(shortest) to \(longest) s", shortest > 2.45 && longest < 3.6 && longest > 1.25 * shortest)
+expect("a knock moves the stone by \(command.hits.map(\.size).max()!)", command.hits.allSatisfy { $0.size < 0.012 })
+expect("the knocks change the stone", command.stage == 0 && command.blows == 0)
+expect("the knocks make chips", windows.allSatisfy { $0[Rig.workStonePart + 1..<Rig.litterParts.lowerBound].allSatisfy { length($0.rotation.columns.0) < 0.01 } })
 collect(command, "a long command")
 
-// A nod: two knocks and a bounce, no hand up, then calm.
+// A nod: one knock and a dip of the body, no hand up, then calm.
 for first in [Mood.idle, .thinking, .read, .search, .edit, .run, .waiting, .worry] {
   for (name, start) in begins {
     for wait in [Float(2.6), 3.3, 4.1] {
@@ -1339,7 +1451,7 @@ for first in [Mood.idle, .thinking, .read, .search, .edit, .run, .waiting, .worr
       }
       let what = "\(name), a nod after \(wait) s of \(first)"
       let knocks = watch.hits[hits...]
-      expect("\(what): \(knocks.count) knocks", knocks.count == 2)
+      expect("\(what): \(knocks.count) knocks", knocks.count == 1)
       if let last = knocks.last { note("late-knock", last.time - begin, what) }
       expect("\(what): he moves from \(low) to \(high)", high - low > 0.05 && high < max(body, Rig.standHeight) + 0.12)
       expect("\(what): a hand at \(hand)", hand < 1.45)
@@ -1348,6 +1460,145 @@ for first in [Mood.idle, .thinking, .read, .search, .edit, .run, .waiting, .worr
       expect("\(what): not calm after it", watch.hits.count == count && watch.isAtIt(.nod) == nil)
       collect(watch, what)
     }
+  }
+}
+
+/// How far out the points of a part are: 1 is the edge of a picture 384 to 340. Sideways, and at the lower edge.
+func edges(_ part: Part) -> (side: Float, down: Float) {
+  var (side, down): (Float, Float) = (0, -9)
+  for q in outlinePoints[part.mesh]! {
+    let v = part.position + part.rotation * q - Camera.eye
+    let t = tan(Camera.fieldOfView / 2) * dot(v, Camera.forward)
+    side = max(side, abs(dot(v, Camera.right)) / (t * 384 / 340))
+    down = max(down, -dot(v, Camera.up) / t)
+  }
+  return (side, down)
+}
+let outlinePoints: [Int: [Vec3]] = Dictionary(uniqueKeysWithValues: (0...MeshSlot.lastStage).map { stage in
+  let points = allPoints(of: MeshSlot.workStone(stage: stage))
+  let far = (0..<120).map { i in
+    let (y, angle) = (1 - (Float(i) + 0.5) / 60, Float(i) * 2.39996)
+    let direction = Vec3(cos(angle) * (1 - y * y).squareRoot(), y, sin(angle) * (1 - y * y).squareRoot())
+    return points.max { dot($0, direction) < dot($1, direction) }!
+  }
+  return (MeshSlot.workStone(stage: stage), far)
+})
+
+// Good news about nothing new: both arms go up for a moment and his feet stay on the ground. A stone that he has begun to
+// carve is worth a small hop, and from stage 3 on it is a real one. The stone never leaves the picture on its way.
+func cheers(_ start: Watch, _ what: String) -> Float {
+  var (watch, high, foot, hands, low): (Watch, Float, Float, Float, Float?) = (start, 0, 0, 0, nil)
+  let feet = (2..<5).map { start.last[3 + 9 * $0].position.y }
+  for step in 0..<(7 * 30) {
+    watch.show(.happy, 1 / 30)
+    let parts = watch.last
+    high = max(high, parts[0].position.y)
+    foot = max(foot, (2..<5).map { parts[3 + 9 * $0].position.y - feet[$0 - 2] }.min()!)
+    hands = max(hands, min(parts[3].position.y, parts[12].position.y))
+    if hands > 1.7 && low == nil && parts[3].position.y < 1.2 { low = Float(step) / 30 }
+    note("stone-aside", edges(parts[Rig.workStonePart]).side, "\(what) at \(watch.time)")
+  }
+  if isVerbose { print("cheer", what, "body", high, "feet", foot, "hands", hands, "down after", low ?? 99) }
+  expect("\(what): the hands get only to \(hands)", hands > 1.7)
+  expect("\(what): \(watch.isAtIt(.happy) ?? "")", watch.isAtIt(.happy) == nil)
+  if foot < 0.02 { expect("\(what): it takes him \(low ?? 99) s", (low ?? 99) < 1.5) }
+  collect(watch, what)
+  return foot
+}
+var hops: [Float] = []
+for (stage, start) in stages.enumerated() {
+  hops.append(cheers(start, "good news at stage \(stage)"))
+  var shown = start
+  shown.show(.done, 5)
+  let again = cheers(shown, "the same news again at stage \(stage)")
+  expect("he hops \(again) for the same stone at stage \(stage)", again < 0.02)
+}
+expect("he hops \(hops)", hops[0] < 0.02 && (1...2).allSatisfy { hops[$0] > 0.04 && hops[$0] < 0.6 * hops[3] } && hops[3...].allSatisfy { $0 > 0.2 })
+// Whatever interrupts the good news: the stone stays in the picture.
+let handovers = all(stages.count * 40) { i -> Float in
+  var watch = stages[i / 40]
+  watch.show(.happy, 0.1 + 0.1 * Float(i % 40))
+  var worst: Float = 0
+  for _ in 0..<(3 * 30) { watch.show(.done, 1 / 30); worst = max(worst, edges(watch.last[Rig.workStonePart]).side) }
+  return worst
+}
+for (i, worst) in handovers.enumerated() { note("stone-aside", worst, "stage \(i / 40), done after \(0.1 + 0.1 * Float(i % 40)) s of good news") }
+for part in Rig.litterParts {
+  let stone = Rig().parts()[part]
+  let down = allPoints(of: stone.mesh).map { q -> Float in
+    let v = stone.position + stone.rotation * q - Camera.eye
+    return -dot(v, Camera.up) / (tan(Camera.fieldOfView / 2) * dot(v, Camera.forward))
+  }.max()!
+  expect("the pebble \(part) is at \(down) of the lower edge", down < 0.97)
+}
+
+// Something new after "finished": the stone comes down from his shell first, and only then his hand goes to his chin.
+for (stage, start) in stages.enumerated() {
+  for next in [Mood.thinking, .read, .search, .edit, .run] {
+    var watch = start
+    watch.show(.done, 5)
+    let begin = watch.time
+    var (gone, chin): (Float?, Bool) = (nil, false)
+    for _ in 0..<(4 * 30) {
+      watch.show(next, 1 / 30)
+      if gone == nil && watch.stone.y < watch.last[0].position.y + 0.65 { gone = watch.time - begin }
+      if next == .thinking && watch.right.y > 0.9 && (watch.rig.isPerched || watch.rig.isCarrying) { chin = true }
+    }
+    if isVerbose { print("gone", stage, next, gone ?? 99) }
+    // A rough stone that he wants to read he only takes in front of him.
+    if stage == 0 && next == .read { expect("a rough one stays up \(gone ?? 99) s", (gone ?? 99) < 1.85) } else { note("late-gone", gone ?? 99, "\(next) after done at stage \(stage)") }
+    expect("he thinks with the stone in the other hand at stage \(stage)", !chin)
+    watch.show(next, 4)
+    expect("\(next) after done at stage \(stage): \(watch.isAtIt(next) ?? "")", watch.isAtIt(next) == nil)
+    if next == .thinking { expect("his hand is not at his chin at stage \(stage)", watch.right.y > 0.9) }
+  }
+}
+
+// Called away and back while his hand is at the stone on his shell: it does not jump.
+let calledBack = all(3 * 60) { i -> Watch in
+  var watch = stages[1 + i / 60 * 2]
+  watch.show(.done, 5)
+  watch.show(i % 2 == 0 ? .read : .thinking, 1.0 + Float(i % 60) / 60)
+  watch.show(.done, 2)
+  return watch
+}
+let hardlyGone = all(120) { n -> Watch in
+  var watch = Watch()
+  watch.show(.idle, 2)
+  watch.show(.done, 2.1 + Float(n) / 120)
+  watch.show(.read, 0.2)
+  watch.show(.done, 2)
+  return watch
+}
+for (n, watch) in hardlyGone.enumerated() { collect(watch, "called back at step \(n)") }
+for (i, watch) in calledBack.enumerated() { collect(watch, "called back after \(1.0 + Float(i % 60) / 60) s") }
+
+// The nod is a gesture of its own: he lifts the stone, knocks once, much firmer than while a command runs, and his body
+// goes down with it. His feet stay where they are.
+for (name, start) in begins {
+  for first in [Mood.idle, .edit, .run, .search] {
+    var watch = start
+    watch.show(first, 3.1)
+    let (begin, hits, ground) = (watch.time, watch.hits.count, watch.rig.stoneRest.y)
+    let feet = (2..<5).map { watch.last[3 + 9 * $0].position.y }
+    var (lift, foot, body, ends): (Float, Float, [Float], Float) = (0, 0, [], 0)
+    for _ in 0..<(3 * 120) {
+      watch.show(.nod, 1 / 120)
+      let height = watch.stone.y - ground
+      lift = max(lift, height)
+      if height > 0.01 { ends = watch.time - begin }
+      if height > 0.03 { expect("\(name), nod after \(first): nothing holds the stone", distance(watch.left, watch.stone) < 0.55) }
+      foot = max(foot, (2..<5).map { watch.last[3 + 9 * $0].position.y - feet[$0 - 2] }.min()!)
+      body.append(watch.last[0].position.y)
+    }
+    let hit = watch.hits[hits...].map(\.size).max() ?? 0
+    let dip = body.max()! - body[body.firstIndex(of: body.max()!)!...].min()!
+    if isVerbose { print("nod", name, first, "lift", lift, "hit", hit, "dip", dip, "ends", ends) }
+    expect("\(name), nod after \(first): the stone gets up \(lift)", lift > 0.2)
+    expect("\(name), nod after \(first): the knock moves it \(hit)", hit > 0.012)
+    expect("\(name), nod after \(first): his body goes down \(dip)", dip > 0.10)
+    expect("\(name), nod after \(first): his feet go up \(foot)", foot < 0.05)
+    expect("\(name), nod after \(first): it takes \(ends) s", ends < 2.2)
   }
 }
 
@@ -1377,11 +1628,14 @@ for part in [calmRig.parts()[Rig.workStonePart], calmRig.parts()[Rig.hammerPart]
 var swing = Rig()
 swing.setMood(.edit)
 var (before, top) = (swing.parts(), swing.parts())
-var (blowsSeen, falls) = (0, [Float]())
+var (blowsSeen, stepsSeen, falls) = (0, 0, [Float]())
+var (bounceFrom, bounce) = (0, [Float]())
 for _ in 0..<(20 * 120) {
   let wasHit = swing.impact > 0.6
   swing.advance(steps: 1)
   let parts = swing.parts()
+  stepsSeen += 1
+  if blowsSeen > 0 && stepsSeen % 4 == 0 { note("hidden-forearm", 1 - Watch.visibleForearm(parts, arm: 0), "an edit") }
   if parts[3].position.y > top[3].position.y { top = parts }
   // The first ones are short.
   if swing.impact > 0.6 && !wasHit && parts[Rig.workStonePart].mesh != MeshSlot.workStone {
@@ -1389,14 +1643,45 @@ for _ in 0..<(20 * 120) {
     let drop = top[0].position.y - parts[0].position.y
     let elbow = top[2].position * 2 - top[3].position
     let aside = dot(top[Rig.hammerPart].position - top[0].position, Camera.right)
-    let ahead = top[0].position.z + 0.9
     if isVerbose && blowsSeen == 0 { print("blow: speed", speed, "drop", drop, "elbow", elbow, "hammer", top[Rig.hammerPart].position, aside) }
     expect("the hammer hits at \(speed)", speed > 7.5)
     expect("his body comes down by \(drop)", drop > 0.12)
-    expect("the hammer is \(aside) beside him at the top", abs(aside) < 0.55 && top[Rig.hammerPart].position.z > ahead)
+    expect("the hammer is \(aside) beside him at the top", abs(aside) < 0.55)
     expect("the elbow is at \(elbow)", elbow.x > top[3].position.x + 0.3)
+    // Up there it stands against the background, above his crown and well above his shoulders, and it is sharp.
+    func height(_ p: Vec3) -> Float { dot(p - Camera.eye, Camera.up) / dot(p - Camera.eye, Camera.forward) * Camera.distance }
+    let raised = height(top[Rig.hammerPart].position)
+    let crown = height(top[0].position + top[0].rotation * Vec3(0, 0.72, 0))
+    let shoulder = max(height(elbow), height(top[10].position * 2 - top[0].position))
+    let blur = abs(dot(top[Rig.hammerPart].position - Camera.eye, Camera.forward) - Camera.focus(on: top[Rig.workStonePart].position))
+    if isVerbose { print("top: over the crown", raised - crown, "over the shoulder", raised - shoulder, "blur", blur) }
+    expect("the hammer is \(raised - crown) above his crown", raised - crown > 0.12)
+    expect("the hammer is \(raised - shoulder) above his shoulders", raised - shoulder > 0.45)
+    // Half a unit is a blur of half a pixel in a picture 384 wide.
+    expect("the raised hammer is \(blur) out of focus", blur < 0.5)
+    // It is cocked: it leans outward over his shoulder, out of the line of the forearm, and shows its long side.
+    func inPicture(_ v: Vec3) -> SIMD2<Float> { SIMD2(dot(v, Camera.right), dot(v, Camera.up)) }
+    func tilt(_ v: SIMD2<Float>) -> Float { atan2(v.x, v.y) * 180 / .pi }
+    let long = inPicture(-top[Rig.hammerPart].rotation.columns.1)
+    let bend = tilt(long) - tilt(inPicture(top[3].position - elbow))
+    if isVerbose { print("cocked: leans", tilt(long), "to the forearm", bend, "long side", length(long)) }
+    expect("the hammer leans \(tilt(long)) degrees outward", (15...50).contains(tilt(long)))
+    expect("the hammer is only \(bend) degrees out of the line of the forearm", bend > 40)
+    expect("the hammer shows only \(length(long)) of its long side", length(long) > 0.6)
     blowsSeen += 1
     top = parts
+  }
+  // After a hard blow it bounces off, and comes back to the stone.
+  if swing.impact > 0.6 && !wasHit { (bounceFrom, bounce) = (stepsSeen, [parts[Rig.hammerPart].position.y]) }
+  if bounceFrom > 0 && stepsSeen > bounceFrom {
+    bounce.append(parts[Rig.hammerPart].position.y)
+    if bounce.count == 15 {
+      let peak = bounce.firstIndex(of: bounce.max()!)!
+      let (up, back) = (bounce[peak] - bounce[0], bounce[peak] - bounce[peak...].min()!)
+      if isVerbose { print("bounce", up, back, "after steps", peak) }
+      expect("the hammer bounces \(up), \(back) after \(peak) steps", up > 0.04 && up < 0.13 && back > 0.04 && (4...9).contains(peak))
+      bounceFrom = 0
+    }
   }
   falls.append((before[Rig.hammerPart].position.y - parts[Rig.hammerPart].position.y) * 120)
   before = parts
@@ -1430,15 +1715,18 @@ for start in [Rig(seed: 7), Rig(seed: 11), star.rig] {
     }
   }
   let calm = heights.sorted()[heights.count / 2]
-  for (step, height) in heights.enumerated() where height > calm + 0.06 {
+  for (step, height) in heights.enumerated() where height > calm + 0.08 {
     let now = Float(step) / 120
     if now - lastLift > 2 { lifts.append(now) }
     lastLift = now
   }
   let pauses = zip(lifts.dropFirst(), lifts).map { $0 - $1 }
+  let quiet = max(pauses.max() ?? 60, 60 - (lifts.last ?? 0))
+  expect("for \(quiet) s he does not beckon", quiet < 7.5)
+  expect("he lifts his hands only by \(heights.max()! - calm)", heights.max()! - calm > 0.18)
   if isVerbose { print("shrugs", pauses, "hands out", low, "calm", calm) }
   expect("his hands come in to \(low)", low > 0.95)
-  expect("he shrugs every \(pauses) s", pauses.count >= 4 && pauses.allSatisfy { (5.5...11.5).contains($0) } && pauses.max()! - pauses.min()! > 0.5)
+  expect("he beckons every \(pauses) s", pauses.count >= 7 && pauses.allSatisfy { (4.8...7.3).contains($0) } && pauses.max()! - pauses.min()! > 0.5)
 }
 
 // He asks within a second or so, and with empty hands, whatever he was at.
@@ -1462,6 +1750,87 @@ for from in moods where from != .waiting {
 note("late-asking", slowest.0, slowest.1)
 note("late-drop", slowestDrop.0, slowestDrop.1)
 
+// While he swaps the stone behind his back his arm stays an arm: the forearm is out of sight for a moment at most.
+for (stage, start) in stages.enumerated().dropFirst() {
+  for kind in kinds {
+    var swapper = start
+    swapper.show(.done, 5)
+    let begin = swapper.time
+    var (hidden, least): (Float, Float) = (0, 1)
+    while swapper.time < begin + 5 {
+      swapper.show(kind, 1 / 30)
+      let share = Watch.visibleForearm(swapper.last, arm: 1)
+      hidden = share < 0.5 ? hidden + 1 / 30 : 0
+      least = min(least, share)
+      note("long-hidden", hidden, "the swap at stage \(stage) for \(kind)")
+    }
+    if isVerbose && stage % 2 == 1 { print("forearm", stage, kind, least) }
+    expect("no swap at stage \(stage) for \(kind)", swapper.swaps == 1)
+  }
+}
+
+// Asked in the middle of a swing he drops the hammer. It falls clear of him, tips over and lies still, and he takes it
+// up from there when he goes on.
+for (name, start) in begins {
+  var (drops, slowest): (Int, Float) = (0, 0)
+  for moment in 0..<60 {
+    var dropper = start
+    dropper.show(.edit, 2 + Float(moment) / 20)
+    let begin = dropper.time
+    var landed: Float?
+    var knocked = false
+    for _ in 0..<(3 * 120) {
+      dropper.show(.waiting, 1 / 120)
+      let low = hammerPoints.map { dot(dropper.last[Rig.hammerPart].rotation * $0, Vec3(0, 1, 0)) }.min()! + dropper.hammer.y
+      if landed == nil && dropper.rig.isHammerFalling && low < 0.02 { landed = dropper.time }
+      if let landed, dropper.rig.isHammerFalling, dropper.time > landed + 0.03 && low > 0.02 { knocked = true }
+    }
+    guard let landed else { continue }  // he had it down already
+    drops += 1
+    let lies = dropper.last[Rig.hammerPart]
+    expect("\(name) \(moment): the dropped hammer stands", abs(lies.rotation.columns.1.y) < 0.02)
+    expect("\(name) \(moment): the dropped hammer does not knock", knocked)
+    let aside = lies.position - Watch.hammerRest
+    expect("\(name) \(moment): the dropped hammer is \(aside) from its place", length(SIMD2(aside.x, aside.z)) < 0.001)
+    let settled = dropper.time - dropper.hammerStill - landed
+    expect("\(name) \(moment): it tips over for \(settled) s", (0.3...0.7).contains(settled))
+    slowest = max(slowest, landed - begin)
+    let place = lies.position
+    dropper.show(.waiting, 3)
+    expect("\(name) \(moment): the hammer moves by itself", distance(place, dropper.hammer) < 1e-5)
+    dropper.show(.edit, 4)
+    expect("\(name) \(moment): he does not take it up again: \(dropper.isAtIt(.edit) ?? "")", dropper.isAtIt(.edit) == nil)
+    dropper.show(.idle, 3)
+    expect("\(name) \(moment): he does not put it down properly", distance(dropper.hammer, Watch.hammerRest) < 0.001)
+    collect(dropper, "the hammer dropped, \(name) \(moment)")
+  }
+  if isVerbose { print("drops", name, drops, "down after", slowest) }
+  expect("\(name): only \(drops) drops", drops > 30)
+}
+
+// He changes his mind at any step while he takes up a hammer that lies there: it does not go into the ground.
+let regrets = all(240) { n -> Watch in
+  var watch = Watch()
+  watch.show(.idle, 2)
+  watch.show(.edit, n < 120 ? 2.3 : 3)
+  watch.show(.waiting, n < 120 ? 0.6 : 1.5)
+  watch.show(.edit, 0.3 + Float(n % 120) / 120)
+  watch.show(.idle, 1)
+  return watch
+}
+for (n, watch) in regrets.enumerated() { collect(watch, "regret \(n)") }
+// He is asked while he already puts the hammer down: however low it is, it does not slide to its place at once.
+// That needs a hammer that is just above the ground, so it goes step by step through the end of the second blow.
+let lowDrops = all(1440) { n -> Watch in
+  var watch = Watch()
+  watch.show(.idle, 2)
+  watch.show(.edit, 3.65 + Float(n / 40) / 120)
+  watch.show(.idle, Float(n % 40) / 120)
+  watch.show(.waiting, 1)
+  return watch
+}
+for (n, watch) in lowDrops.enumerated() { collect(watch, "low drop \(n)") }
+
 // The stone he holds up, looks at or carries on his shell is sharp.
 for (mood, wait) in [(Mood.happy, Float(2)), (.done, 6), (.read, 4)] {
   var watch = star
@@ -1478,7 +1847,7 @@ func firstChips(_ seed: UInt32) -> [Vec3] {
   rig.setMood(.edit)
   let chips = Rig.workStonePart + 1..<Rig.litterParts.lowerBound
   for _ in 0..<(30 * 120) where rig.parts()[Rig.workStonePart].mesh == MeshSlot.workStone(stage: 0) { rig.advance(steps: 1) }
-  rig.advance(steps: 90)
+  rig.advance(steps: 24)
   return rig.parts()[chips].map(\.position)
 }
 let landed = (1...6).map { firstChips(UInt32($0 * 7919)) }
@@ -1489,6 +1858,29 @@ for i in 0..<6 { for j in 0..<i {
   if way < 0.05 { alike += 1 }
 } }
 expect("\(alike) of 15 pairs of bursts are alike", alike == 0)
+
+// The chips of a blow keep their size as long as somebody sees them, and are out of the picture before the next blow.
+for seed in 1...12 {
+  var rig = Rig(chipSeed: UInt32(seed * 7919))
+  rig.setMood(.edit)
+  let chips = Rig.workStonePart + 1..<Rig.litterParts.lowerBound
+  for _ in 0..<(30 * 120) where rig.parts()[Rig.workStonePart].mesh == MeshSlot.workStone(stage: 0) { rig.advance(steps: 1) }
+  func size(_ part: Part) -> Float { length(part.rotation.columns.0) }
+  var before = rig.parts()
+  let sizes = chips.map { size(before[$0]) }
+  expect("\(sizes) are no chips", sizes.allSatisfy { $0 > 0.1 })
+  for _ in 0..<160 {
+    rig.advance(steps: 1)
+    let parts = rig.parts()
+    for (i, chip) in chips.enumerated() where size(before[chip]) > 0.01 {
+      let v = before[chip].position - Camera.eye
+      let down = -dot(v, Camera.up) / (tan(Camera.fieldOfView / 2) * dot(v, Camera.forward))
+      expect("a chip shrinks at \(down) of the picture", abs(size(parts[chip]) - sizes[i]) < 1e-4 || down > 1)
+    }
+    before = parts
+  }
+  expect("a chip is still there after 1.3 s", chips.allSatisfy { size(before[$0]) < 0.01 })
+}
 
 // Old chips: he pushes them around where he searches, and nowhere else.
 var search = Watch()
@@ -1579,8 +1971,53 @@ for mood in [Mood.happy, .idle, .edit, .read, .search, .nod] {
   expect("15 frames a second look different", gaps.max()! < 0.001)
 }
 
+// Many changes of mind in a short time.
+let bursts = all(3000) { n -> Watch in
+  var state = UInt64(n + 1) &* 7919
+  func random() -> Float {
+    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    return Float(state >> 40) / 16_777_216
+  }
+  func any() -> Mood { moods[Int(random() * 10.999)] }
+  _ = random()
+  var watch = Watch(seed: UInt32(n))
+  watch.show(.idle, 2)
+  watch.show(.edit, 0.5 + 22 * random() * random())
+  if n % 2 == 0 {
+    // The stone goes to his shell and he puts it down again, and then he needs a new one.
+    watch.show(random() < 0.5 ? .happy : .done, 1 + 3 * random())
+    watch.show([.thinking, .idle, .worry, .waiting, .done, .nod][Int(random() * 5.999)], 2.5 * random() * random())
+    watch.show(kinds[Int(random() * 3.999)], 3)
+  } else {
+    for _ in 0..<5 { watch.show(random() < 0.35 ? .edit : any(), 0.03 + 3.5 * random() * random()) }
+  }
+  watch.show(any(), 2)
+  return watch
+}
+// Three quick changes while the stone is over his crown can still bring it too deep into his shell: he sinks or gets up
+// under it. That is not solved, only kept from getting worse, so it has limits of its own.
+for (n, watch) in bursts.enumerated() {
+  var watch = watch
+  for name in ["in-shell", "rough-in-shell", "held-pierced"] {
+    if let found = watch.worst.removeValue(forKey: name) { note("burst-\(name)", found.value, "burst \(n), \(found.mood) at \(found.time) s") }
+  }
+  collect(watch, "burst \(n)")
+}
+// These went wrong once: a stone in sight behind him, a hammer in the ground and one that slid, and a late blow.
+for (name, script) in [
+  ("seen", [(Mood.idle, 2), (.edit, 16), (.happy, 2.956), (.thinking, 1.692), (.read, 5)]),
+  ("in the ground", [(.idle, 2), (.edit, 2.7), (.waiting, 0.15), (.edit, 0.667), (.idle, 7)]),
+  ("slid", [(.idle, 2), (.edit, 3.925), (.idle, 0.075), (.waiting, 4)]),
+  ("late", [(.idle, 2), (.edit, 30), (.idle, 3), (.run, 7.25), (.edit, 7)]),
+] as [(String, [(Mood, Float)])] {
+  var watch = Watch()
+  for (mood, seconds) in script { watch.show(mood, seconds) }
+  collect(watch, name)
+}
+
 // Nobody sees him take another stone.
 let views = all(swapViews.count) { max(Watch.visiblePart(swapViews[$0].before), Watch.visiblePart(swapViews[$0].after)) }
+if isVerbose { print("swaps seen", views.filter { $0 > 0.01 }.count, views.sorted().suffix(6)) }
 let clearest = views.indices.max { views[$0] < views[$1] }
 worst["visible-swap"] = clearest.map { (views[$0], "\(swapViews[$0].name), \(views.count) swaps") } ?? (1, "")
 expect("only \(views.count) swaps", views.count > 20)
@@ -1591,7 +2028,7 @@ let limits: [String: Float] = [
   // The rough stone is round below and lies a little in the ground.
   "rough-sunk": 0.065, "sunk": 0.022, "slip": 0.03, "regrip": 0.1, "pierced": 0.07, "held-pierced": 0.065, "loose": 0.01,
   // A stone that he lifts off his shell or puts there turns a little in his hand.
-  "in-shell": 0.075, "rough-in-shell": 0.13, "on-shell": 0.03, "rough-on-shell": 0.11, "in-limb": 0.07, "slides": 0.001, "gap": 0, "late-asking": 2.0, "late-drop": 1.25, "late-release": 0.65, "hidden": 0.4, "late-kind": 6, "late-knock": 1.7, "lively-command": 0.8,
+  "in-shell": 0.075, "rough-in-shell": 0.13, "on-shell": 0.03, "rough-on-shell": 0.11, "in-limb": 0.07, "slides": 0.001, "gap": 0, "late-asking": 2.0, "late-drop": 1.25, "late-release": 0.65, "hidden": 0.4, "late-kind": 6, "late-knock": 1.7, "hammer-sunk": 0.055, "stone-aside": 0.98, "late-gone": 1.65, "late-hit": 0.02, "burst-in-shell": 0.16, "burst-rough-in-shell": 0.145, "burst-held-pierced": 0.07, "hammer-in-shell": 0.02, "hammer-jump": 0.12, "hammer-start": 0.01, "hammer-spin": 13, "hidden-forearm": 0.5, "long-hidden": 0.13,
   // One of 150 points is less than a pixel.
   "visible-swap": 0.01,
 ]

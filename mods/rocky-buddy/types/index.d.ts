@@ -17,7 +17,8 @@ export type HelperMood = 'idle' | 'done' | 'thinking' | `working ${Work}` | 'wor
 // waits for the person, for a yes or no (`permission`) or another answer, and
 // Rocky is shown so. `rest` picks an idle Rocky's words: no
 // turn yet, a turn that finished, one that did not, or ''. While the main turn
-// runs it is 'turn', and his last words stay.
+// runs it is 'turn', and his last words stay. After an answered turn it is
+// 'friends' as long as a subagent still works.
 export type RockyMood = {
   mood: OwnMood
   detail: string
@@ -25,7 +26,7 @@ export type RockyMood = {
   until: number
   friendStarts: number[]
   waiting: '' | 'permission' | 'question'
-  rest: '' | 'ready' | 'turn' | 'done' | 'stopped'
+  rest: '' | 'ready' | 'turn' | 'friends' | 'done' | 'stopped'
   // True when the assistant set this mood itself (rocky_mood): later tool-call
   // narration does not replace it while it lasts.
   says: boolean

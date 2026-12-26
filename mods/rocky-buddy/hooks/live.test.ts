@@ -305,6 +305,7 @@ const setUp = (on: On, options: Options = {}) => {
     losses: 0,
     sends: 0,
     isCellSlow: false,
+    callWaits: undefined as Promise<void> | undefined,
     battery: 'AC',
     source: 'source',
     files,
@@ -352,7 +353,11 @@ const setUp = (on: On, options: Options = {}) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
   on('turn.start', () => ({ turnId: 't1' }))
-  on('tool.call', () => ({ result: {} }) as never)
+  on('tool.call', async (_, e) => {
+    await seen.callWaits
+    const isMerge = 'command' in e && e.command === 'gh pr merge 1'
+    return { result: {}, ...(isMerge ? { text: 'Merged pull request me/it#1 (x)' } : {}) } as never
+  })
   on('tool.register', () => answer({ tool: 'mcp__rocky-buddy__rocky_mood' }))
   on('command.register', () => answer({ command: 'rocky' }))
   on('settings.read', () => answer({ prefersReducedMotion: options.motion ?? false }))
@@ -1060,6 +1065,24 @@ test('nor does a long silence, or a face set to idle', { timeoutMs: 20_000 }, as
   expect(await told()).toEqual(['working run'])
 })
 
+test('the time of a command is in the bubble, and does not wake the helper', { timeoutMs: 20_000 }, async ($, on) => {
+  const seen = setUp(on)
+  const { ui, pass } = await open($, seen)
+  let go = () => {}
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  seen.callWaits = new Promise(resolve => (go = resolve))
+  const running = $.tool.call({ tool: 'Bash', command: 'make' })
+  await settle()
+  await pass(1000)
+  const before = seen.helper().told.length
+  await pass(30_000)
+  expect(await ui.find({ type: 'Text', text: /run: make 30s/ })).toBeTruthy()
+  // Calmer after a while, and never livelier for the time.
+  expect(seen.helper().told.slice(before)).toEqual(['fps 15'])
+  go()
+  await running
+})
+
 test('a long command is never frozen in front of the person', { timeoutMs: 20_000 }, async ($, on) => {
   const { seen, pass } = await posing($, on)
   await call($, 'Bash', { command: 'make' })
@@ -1104,16 +1127,111 @@ test('an answered turn: happy, then done until the next prompt', { timeoutMs: 20
 
 test('good news after the turn is a nod, and then he is done again', async ($, on) => {
   const { told, pass } = await posing($, on)
-  await spawns($)
   await ends($)
   await pass(5000)
   await told()
-  await agentEnds($)
-  expect((await told()).slice(-1)).toEqual(['nod'])
-  await pass(5000)
-  expect(await told()).toEqual(['done'])
   await $.session.compact({ trigger: 'manual', messages: [MSG] } as never)
   expect(await told()).toEqual(['nod'])
+  await pass(7000)
+  expect(await told()).toEqual(['done'])
+})
+
+for (const [what, answer, first] of [['reports', 'Status: DONE', ['nod']], ['just ends', 'x', []]] as const) {
+  test(`he works on while a friend does, and jumps once it ${what}`, { timeoutMs: 30_000 }, async ($, on) => {
+    const { seen, told, pass } = await posing($, on)
+    await spawns($)
+    await settle()
+    expect(await told()).toEqual(['working run'])
+    await ends($)
+    await pass(30_000)
+    expect(await told()).toEqual([])
+    await agentEnds($, answer)
+    seen.info = async () => ({ status: 'idle' })
+    await $.session.state({ status: 'idle' })
+    expect(await told()).toEqual([...first])
+    await pass(5000)
+    expect(await told()).toEqual(['happy'])
+    await pass(5000)
+    expect(await told()).toEqual(['done'])
+  })
+}
+
+test('one jump for one answer: the turn for the friend\'s result has it', { timeoutMs: 30_000 }, async ($, on) => {
+  const { seen, told, pass } = await posing($, on)
+  await $.session.state({ status: 'busy' })
+  await spawns($)
+  await settle()
+  await ends($)
+  await agentEnds($, 'x')
+  await pass(6000) // its start takes long, but the session is at work
+  const meanwhile = await told()
+  expect(meanwhile).not.toContain('happy')
+  expect(meanwhile).not.toContain('done')
+  await $.turn.start({ text: '', turnId: 't1' })
+  await pass(6000)
+  expect(await told()).not.toContain('happy')
+  await ends($)
+  expect(await told()).toEqual(['happy'])
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await pass(9000)
+  expect(await told()).toEqual(['done'])
+})
+
+test('where the session was still at work, he jumps when it is idle', { timeoutMs: 30_000 }, async ($, on) => {
+  const { seen, told, pass } = await posing($, on)
+  await $.session.state({ status: 'busy' })
+  await spawns($)
+  await settle()
+  await ends($)
+  await agentEnds($, 'x')
+  await pass(6000)
+  expect(await told()).not.toContain('happy')
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await pass(5000)
+  expect(await told()).toEqual(['happy'])
+})
+
+test('nor does a good end after the problem of another friend', { timeoutMs: 30_000 }, async ($, on) => {
+  const { seen, told, pass } = await posing($, on)
+  await spawns($)
+  await spawns($)
+  await settle()
+  await ends($)
+  await $.turn.complete({ turnId: 'sub', agentId: 'a2', answer: 'Status: BLOCKED', durationMs: 1, isAborted: false, reason: 'answer' } as never)
+  await pass(22_000)
+  await told()
+  await agentEnds($)
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  expect(await told()).toEqual(['nod'])
+  await pass(9000)
+  const moods = await told()
+  expect(moods).not.toContain('happy')
+  expect(moods.slice(-1)).toEqual(['done'])
+})
+
+test('a friend that was stopped, or is stuck, gets no jump', { timeoutMs: 30_000 }, async ($, on) => {
+  const { seen, told, pass } = await posing($, on)
+  await spawns($)
+  await settle()
+  await ends($)
+  await agentEnds($, 'Status: BLOCKED')
+  seen.info = async () => ({ status: 'idle' })
+  await $.session.state({ status: 'idle' })
+  await pass(30_000)
+  const moods = await told()
+  expect(moods).not.toContain('happy')
+  expect(moods.slice(-1)).toEqual(['done'])
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await spawns($)
+  await settle()
+  await ends($)
+  await told()
+  await $.turn.complete({ turnId: 'sub', agentId: 'a2', answer: '', durationMs: 1, isAborted: true, reason: 'aborted' } as never)
+  await pass(6000)
+  expect(await told()).toEqual(['done'])
 })
 
 test('a reload after an answered turn is done at once', async ($, on) => {

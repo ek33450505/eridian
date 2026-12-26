@@ -27,7 +27,7 @@ final class Tracer {
     var eye, right, up, forward: SIMD4<Float>
     var keyDirection, keyColor: SIMD4<Float>
     var focalLength, aperture, focusDistance: Float
-    var frame, samples, width, height, hammer: UInt32
+    var frame, samples, width, height: UInt32
   }
 
   /// Where a mesh lies in the shared buffers, and what every instance of it has in common.
@@ -189,7 +189,7 @@ final class Tracer {
       focalLength: Float(height) * 0.5 / tan(Camera.fieldOfView * 0.5), aperture: 0.075,
       focusDistance: focus,
       frame: UInt32(truncatingIfNeeded: frame), samples: UInt32(samples),
-      width: UInt32(width), height: UInt32(height), hammer: UInt32(Rig.hammerPart))
+      width: UInt32(width), height: UInt32(height))
   }
 }
 

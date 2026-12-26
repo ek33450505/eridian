@@ -54,6 +54,11 @@ export const failCount = (runner: string, text: string | undefined): number | un
   return n !== undefined && Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined
 }
 
+// `gh pr merge` may also only queue the request, or switch on auto-merge: it has
+// merged where it says so.
+const MERGED = /^(?:\S{1,3} )?(?:Merged|Squashed and merged|Rebased and merged) pull request [\w./-]{0,200}#\d/m
+const isMerged = (text: string | undefined) => typeof text === 'string' && MERGED.test(text.slice(-TAIL))
+
 // The mood a finished call earns, or undefined to leave the usual (working, or
 // worry on any other failure).
 export const outcomeFor = (
@@ -78,10 +83,87 @@ export const outcomeFor = (
     return { mood: 'happy', detail: 'good: tests pass' }
   }
   if (failed) return undefined
-  if (kind === 'commit') return { mood: 'happy', detail: 'good good: commit' }
-  if (kind === 'push') return { mood: 'happy', detail: 'good good: push' }
-  if (kind === 'merge') return { mood: 'happy', detail: 'amaze amaze: merged', ttl: 8000 }
+  if (kind === 'commit') return { mood: 'happy', detail: 'good: committed' }
+  if (kind === 'push') return { mood: 'happy', detail: 'good: pushed' }
+  if (kind === 'merge' && isMerged(text)) return { mood: 'happy', detail: 'good: merged', ttl: 8000 }
   return undefined
+}
+
+// ---- did the command do its work? ----
+
+// "good" needs more than a command that ended well: that end must be the one of the
+// command itself, and it must have been told to do the work. So this is a list of
+// what is known, and anything else is not: plain words and the flags below, a
+// message for a commit, and nothing after it but what runs only then (`&&`). (No
+// pattern and no `@file`: what they stand for could be a flag.)
+const PLAIN_WORDS = /[A-Za-z0-9._/:=,+%^~-]+/y
+const QUOTED_MESSAGE = /"[^"\\$`]*"|'[^']*'/y
+// The one other form of a message: `"$(cat <<'EOF'`, the text, `EOF`, `)"`.
+const HEREDOC_START = `"$(cat <<'EOF'\n`
+const HEREDOC_END = '\nEOF\n'
+const HEREDOC_CLOSE = /[ \t]*\)"/y
+// Per tool, since a letter differs: `-v` is more words to pytest, the version to bats.
+// (Not `go test -run` nor `bats --filter`: they pass where no test has that name.)
+const PACKAGE_FLAGS = ['--', '-s', '--silent', '--run', '--coverage', '--ci']
+const TEST_FLAGS: Record<string, readonly string[]> = {
+  pytest: ['-q', '-qq', '-v', '-vv', '-vvv', '-x', '-s', '-k', '-m', '-n', '-ra', '--quiet', '--verbose', '--tb', '--maxfail', '--lf', '--ff'],
+  bats: ['-r', '-j', '--recursive', '--jobs'],
+  npm: PACKAGE_FLAGS,
+  pnpm: PACKAGE_FLAGS,
+  yarn: PACKAGE_FLAGS,
+  go: ['-v', '-race', '-count=1', '-short', '-timeout', '-cover'],
+  cargo: ['-q', '-v', '-vv', '-p', '-j', '--quiet', '--verbose', '--release', '--workspace', '--lib', '--package', '--all-features', '--features', '--jobs'],
+}
+const KNOWN_FLAGS: Record<Exclude<Kind, 'test'>, readonly string[]> = {
+  commit: [
+    '--', '-m', '-am', '-a', '-F', '-n', '-q', '-s', '-v', '--message', '--file', '--all', '--amend', '--no-edit', '--no-verify', '--quiet',
+    '--signoff', '--verbose', '--allow-empty',
+  ],
+  push: ['-u', '-f', '-q', '-v', '--set-upstream', '--force', '--force-with-lease', '--tags', '--follow-tags', '--no-verify', '--quiet', '--verbose', '--atomic'],
+  merge: ['-s', '-m', '-r', '-d', '-R', '--squash', '--merge', '--rebase', '--delete-branch', '--admin', '--repo'],
+}
+
+const matchAt = (re: RegExp, text: string, i: number) => {
+  re.lastIndex = i
+  return re.exec(text)?.[0] ?? ''
+}
+const messageAt = (text: string, i: number) => {
+  if (!text.startsWith(HEREDOC_START, i)) return matchAt(QUOTED_MESSAGE, text, i)
+  const end = text.indexOf(HEREDOC_END, i + HEREDOC_START.length - 1)
+  const close = end < 0 ? '' : matchAt(HEREDOC_CLOSE, text, end + HEREDOC_END.length)
+  return close === '' ? '' : text.slice(i, end + HEREDOC_END.length + close.length)
+}
+
+// The words of the first command, if all of the line can be read. One pass: it
+// stops at the first thing that is not known.
+const firstWords = (text: string): string[] | undefined => {
+  const first: string[] = []
+  let words = first
+  for (let i = 0; ; ) {
+    while (text[i] === ' ' || text[i] === '\t') i++
+    if (i >= text.length) return words.length === 0 ? undefined : first
+    if (text.startsWith('&&', i)) {
+      if (words.length === 0) return undefined
+      words = []
+      i += 2
+      continue
+    }
+    const isMessage = words[0] === 'git' && words[1] === 'commit' && ['-m', '-am', '--message'].includes(words.at(-1) ?? '')
+    const isErrors = text.startsWith('2>&1', i)
+    const word = isErrors ? '2>&1' : (isMessage && messageAt(text, i)) || matchAt(PLAIN_WORDS, text, i)
+    i += word.length
+    const isWhole = i >= text.length || text[i] === ' ' || text[i] === '\t' || text.startsWith('&&', i)
+    if (word === '' || !isWhole) return undefined
+    if (!isErrors) words.push(/^["']/.test(word) ? '""' : word)
+  }
+}
+
+export const isDone = (command: string, kind: Kind): boolean => {
+  const words = firstWords(command)
+  if (!words || (words[0] === 'uv' && words[2] !== 'pytest')) return false
+  const tool = words[0] === 'uv' ? 'pytest' : (words[0] ?? '')
+  const known = kind === 'test' ? (TEST_FLAGS[tool] ?? []) : KNOWN_FLAGS[kind]
+  return words.every(word => !word.startsWith('-') || known.includes(word) || known.includes(word.split('=')[0] ?? ''))
 }
 
 // A permission ask that a person answers.
