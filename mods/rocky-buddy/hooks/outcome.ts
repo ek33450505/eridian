@@ -6,9 +6,9 @@ import type { OwnMood } from '../types'
 
 export type Kind = 'test' | 'commit' | 'push' | 'merge'
 
-export type Outcome = { mood: OwnMood; detail: string; ttl?: number }
+type Outcome = { mood: OwnMood; detail: string; ttl?: number }
 
-export const MAX_COUNT = 9999
+const MAX_COUNT = 9999
 // A line has room for 19 characters (see ROOM in register.tsx). A bigger count
 // than this leaves out the word `tests`.
 const MAX_COUNT_OF_TESTS = 9
@@ -54,6 +54,38 @@ export const failCount = (runner: string, text: string | undefined): number | un
   return n !== undefined && Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined
 }
 
+// A run without a single test can end well, too, and so can one that skipped them all. Its output says so, in the
+// words of cargo, go, pytest, unittest, bats, jest, vitest, mocha or node, whichever of them a script runs. Where
+// some packages have no tests and others do, one that ran is enough.
+const NONE_RAN = [
+  /^running 0 tests\b/m,
+  /\[no test files\]|\[no tests to run\]/,
+  /^[ \t]{1,8}\S{1,500}[ \t]{1,8}coverage: 0\.0% of statements/m, // go with -cover
+  /\bno tests ran\b/,
+  /^1\.\.0\b/m,
+  /\bno test(?:s| files) found\b/i,
+  /\b0 pass(?:ed|ing)?\b/,
+  /^(?:#|\u2139) (?:tests|pass) 0\b/m,
+  /^Ran 0 tests\b/m,
+  /^Ran (\d{1,6}) tests? in [^\n]{0,40}\s{1,4}OK \(skipped=\1\)/m,
+  /\b[1-9]\d{0,5} skipped\b/,
+  /^ok \d{1,6} [^\n]{0,500}# skip\b/m,
+]
+const ONE_RAN = [
+  /\b[1-9]\d{0,5} (?:tests? )?pass(?:ed|ing)?\b/,
+  /^(?:#|\u2139) pass [1-9]/m,
+  // (Not node's `ok 1 - name`: a suite whose tests were all skipped has that, too. It counts them as above.)
+  /^ok[ \t](?!\d{1,6} - |[^\n]{0,500}(?:\[no tests to run\]|# skip\b))/m,
+  // (Of unittest alone: others count the skipped ones so, and say how many passed.)
+  /^Ran ([1-9]\d{0,5}) tests? in (?![^\n]{0,40}\s{1,4}OK \(skipped=\1\))/m,
+]
+const COLOURS = /\u001b\[[\d;]{0,20}m/g
+const saysNoneRan = (text: string | undefined) => {
+  if (typeof text !== 'string') return false
+  const end = text.slice(-TAIL).replace(COLOURS, '')
+  return NONE_RAN.some(re => re.test(end)) && !ONE_RAN.some(re => re.test(end))
+}
+
 // `gh pr merge` may also only queue the request, or switch on auto-merge: it has
 // merged where it says so.
 const MERGED = /^(?:\S{1,3} )?(?:Merged|Squashed and merged|Rebased and merged) pull request [\w./-]{0,200}#\d/m
@@ -80,7 +112,7 @@ export const outcomeFor = (
               : `${n > MAX_COUNT ? `${MAX_COUNT}+` : n} fail`
       return { mood: 'worry', detail: `worry: ${said}` }
     }
-    return { mood: 'happy', detail: 'good: tests pass' }
+    return saysNoneRan(text) ? undefined : { mood: 'happy', detail: 'good: tests pass' }
   }
   if (failed) return undefined
   if (kind === 'commit') return { mood: 'happy', detail: 'good: committed' }
@@ -161,6 +193,8 @@ const firstWords = (text: string): string[] | undefined => {
 export const isDone = (command: string, kind: Kind): boolean => {
   const words = firstWords(command)
   if (!words || (words[0] === 'uv' && words[2] !== 'pytest')) return false
+  // A merge is known by a line of its output, which must not be that of another command.
+  if (kind === 'merge' && command.includes('&&')) return false
   const tool = words[0] === 'uv' ? 'pytest' : (words[0] ?? '')
   const known = kind === 'test' ? (TEST_FLAGS[tool] ?? []) : KNOWN_FLAGS[kind]
   return words.every(word => !word.startsWith('-') || known.includes(word) || known.includes(word.split('=')[0] ?? ''))
@@ -171,7 +205,7 @@ export const isPersonAsk = (decision: unknown, approver: unknown) => decision ==
 
 // ---- a subagent's report ----
 
-export type AgentStatus = 'DONE' | 'DONE_WITH_CONCERNS' | 'BLOCKED' | 'NEEDS_CONTEXT'
+type AgentStatus = 'DONE' | 'DONE_WITH_CONCERNS' | 'BLOCKED' | 'NEEDS_CONTEXT'
 
 // Only the end of a report is looked at, and only for a status token: the line
 // `Status: DONE` (with the markdown forms `**Status:** DONE`) or the JSON member

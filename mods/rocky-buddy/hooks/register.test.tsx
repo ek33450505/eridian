@@ -268,7 +268,7 @@ test('a session.start after turn.complete resets happy to idle', async ($, on) =
 
 test('a tool call that settles after turn.complete leaves happy alone', async ($, on) => {
   world(on)
-  const clock = mock.clock(on)
+  mock.clock(on)
   on('command.register', () => ({ value: { command: 'rocky' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -289,7 +289,7 @@ test('a tool call that settles after turn.complete leaves happy alone', async ($
 
 test('a subagent turn.complete moves nothing, and its tool calls still do', async ($, on) => {
   world(on)
-  const clock = mock.clock(on)
+  mock.clock(on)
   on('command.register', () => ({ value: { command: 'rocky' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -1121,8 +1121,6 @@ const watch = (on: On, toolResult: Record<string, unknown> = { result: {} }, hom
   return { clock, seen }
 }
 
-type Seen = ReturnType<typeof watch>['seen']
-
 // A session in `cwd`: starts, takes a turn and a tool call, runs half a second.
 // Rocky is "here" if he opened a pane, wrote state and blitted; "away" if he did
 // none of those. Anything in between fails.
@@ -1150,14 +1148,14 @@ const P = `${HOME}/Projects/personal`
 test('a personal session gets Rocky, a work session does not, and work wins when both match', async ($, on) => {
   const w = watch(on)
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
-  expect(await visit($, w, `${W}/crosscheck`)).toBe('away')
+  expect(await visit($, w, `${W}/acme`)).toBe('away')
   expect(await visit($, w, `${HOME}/Documents`)).toBe('away')
 })
 
 test('both match: work wins', { options: { personalUnder: '~/Projects', workUnder: '~/Projects/work' } }, async ($, on) => {
   const w = watch(on)
   expect(await visit($, w, `${HOME}/Projects/sandbox`)).toBe('here')
-  expect(await visit($, w, `${W}/crosscheck`)).toBe('away') // inside both: work wins
+  expect(await visit($, w, `${W}/acme`)).toBe('away') // inside both: work wins
   expect(await visit($, w, `${W}`)).toBe('away') // the folder itself
 })
 
@@ -1210,7 +1208,7 @@ test('with no HOME even absolute folders are not trusted', { options: { personal
 test('a work session leaves everything alone and tool results pass through unchanged', async ($, on) => {
   const answer = { result: { ok: 1 } }
   const w = watch(on, answer)
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   const writes = w.seen.writes
   await $.turn.start({ text: 'go', turnId: 't1' })
@@ -1229,7 +1227,7 @@ test('/rocky says why he is not here', async ($, on) => {
   const w = watch(on)
   on('command.run', () => ({ text: 'the engine' }))
   void w
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   expect((await $.command.run({ command: 'rocky', args: '' } as never)).text).toBe('Rocky stays home in work sessions.')
 
@@ -1246,7 +1244,7 @@ test('a session that moves into a work directory stands down, and back', async (
   const w = watch(on)
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
 
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.turn.start({ text: 'go', turnId: 't2' }) // judged again at each turn
   expect(w.seen.closed).toBe(1) // the pane is closed
   const sent = blits.length
@@ -1311,7 +1309,7 @@ test('a cd into a work folder in the middle of a turn: the next stamp stops the 
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
   expect(w.seen.closed).toBe(0)
 
-  cwdNow = `${W}/crosscheck` // no turn boundary: nothing re-judges but the ticker's stamp
+  cwdNow = `${W}/acme` // no turn boundary: nothing re-judges but the ticker's stamp
   const frames = w.seen.frames
   await w.clock.advance(83 * 6)
 
@@ -1465,7 +1463,7 @@ test('an fs.exists that fails fails closed for an explicit work folder', { optio
 
 test('sent away with no ticker at all: the pane still closes, at session.start and at each turn', async ($, on) => {
   const w = watch(on)
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   expect(w.seen.closed).toBe(1)
   await $.turn.start({ text: 'go', turnId: 't1' })
@@ -1543,7 +1541,7 @@ test('after a cd into work, at most 4 more picture swaps happen before the pane 
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
 
   const before = blits.length
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await w.clock.advance(83 * 12)
 
   expect(w.seen.closed).toBe(1)
@@ -1555,7 +1553,7 @@ test('the pane is opened once when a session starts again after being sent away'
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
   expect(opened).toBe(1)
 
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.turn.start({ text: 'go', turnId: 't2' }) // sent away
   cwdNow = `${P}/eridian`
   await $.session.start({ ...SESSION, cwd: cwdNow })
@@ -1569,7 +1567,7 @@ test('the pane is opened once when a session starts again after being sent away'
 
 test('a tool call in a work directory closes a pane left open, and keeps doing so', async ($, on) => {
   const w = watch(on)
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   expect(w.seen.closed).toBe(1) // session.start
 
@@ -1585,7 +1583,7 @@ test('a tool call in a work directory closes a pane left open, and keeps doing s
 
 test('a turn.complete in a work directory closes a pane left open', async ($, on) => {
   const w = watch(on)
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   const closed = w.seen.closed
 
@@ -1599,7 +1597,7 @@ test('a cd to work mid-turn closes the pane at the next tool call, and a cd back
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
   expect(opened).toBe(1)
 
-  cwdNow = `${W}/crosscheck` // no turn boundary
+  cwdNow = `${W}/acme` // no turn boundary
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await settle()
   expect(w.seen.closed).toBeGreaterThanOrEqual(1)
@@ -1680,7 +1678,7 @@ test('a tool call and a turn start racing to reopen a parked pane open it exactl
   expect(await visit($, w, `${P}/eridian`)).toBe('here')
   expect(opened).toBe(1)
 
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.tool.call({ tool: 'Bash', command: 'ls' }) // sent away: parked
   await settle()
   expect(w.seen.closed).toBeGreaterThanOrEqual(1)
@@ -1825,6 +1823,9 @@ const CASES: [string, string, Record<string, unknown>, string][] = [
   ['WebSearch', 'WebSearch', { query: 'q', mode: 'standard' }, 'look look: web'],
   ['Agent', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'code-reviewer' }, 'friend: code-reviewer'],
   ['Task', 'Task', { subagent_type: 'planner' }, 'friend: planner'],
+  ['Agent with a CAST name', 'Agent', { subagent_type: 'planner__rocky' }, 'friend: planner'],
+  ['Agent of a type that looks sensitive', 'Agent', { subagent_type: 'my-api-key-abc' }, 'friend friend'],
+  ['Agent of a type like a token', 'Agent', { subagent_type: 'ghp_a1b2c3' }, 'friend friend'],
   ['Agent without a type', 'Agent', { description: 'd', prompt: 'p' }, 'friend friend'],
   ['an MCP tool', 'mcp__neon__run_sql', { sql: 'select 1' }, 'tool tool: neon'],
   ['an MCP server with a hyphen', 'mcp__my-server__x', {}, 'tool tool: my-server'],
@@ -1835,8 +1836,8 @@ const CASES: [string, string, Record<string, unknown>, string][] = [
   ['Read with an object for a path', 'Read', { file_path: { a: 1 } }, 'read read'],
   ['Bash with a number for a command', 'Bash', { command: 7 }, 'work work: Bash'],
   ['Bash with no command', 'Bash', {}, 'work work: Bash'],
-  ['a path under workUnder', 'Edit', { file_path: `${W}/crosscheck/secret.ts` }, 'edit edit'],
-  ['a plain file under workUnder', 'Edit', { file_path: `${W}/crosscheck/app.ts` }, 'edit edit'],
+  ['a path under workUnder', 'Edit', { file_path: `${W}/acme/secret.ts` }, 'edit edit'],
+  ['a plain file under workUnder', 'Edit', { file_path: `${W}/acme/app.ts` }, 'edit edit'],
   ['a path that reaches workUnder through ..', 'Read', { file_path: `${P}/../work/x/secret.ts` }, 'read read'],
   ['a relative path into workUnder', 'Read', { file_path: '../../work/x/plain.ts' }, 'read read'],
   ['a relative path in the project', 'Read', { file_path: 'src/app.ts' }, 'read read: app.ts'],
@@ -1866,7 +1867,7 @@ const CASES: [string, string, Record<string, unknown>, string][] = [
   ['a path with a control character in its name', 'Read', { file_path: `${SRC}/a\u0001\u0002b.ts` }, 'read read: ab.ts'],
   ['a path with a C1 control in its name', 'Read', { file_path: `${SRC}/a\u009bb.ts` }, 'read read: ab.ts'],
   ['a long basename is capped', 'Read', { file_path: `${SRC}/${SPACED}.ts` }, `read read: ${'ab.cd.'.repeat(10).slice(0, 23)}…`],
-  ['a subagent type with an escape', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'x\u001b[1my' }, 'friend: xy'],
+  ['a subagent type with an escape', 'Agent', { description: 'd', prompt: 'p', subagent_type: 'x\u001b[1my' }, 'friend friend'],
   ['whitespace in a name collapses', 'Read', { file_path: `${SRC}/a  \t b.ts` }, 'read read: a b.ts'],
   ['a non-breaking space becomes a space', 'Read', { file_path: `${SRC}/a  b.ts` }, 'read read: a b.ts'],
   ['letters of other scripts are kept', 'Read', { file_path: `${SRC}/über-日本.ts` }, 'read read: über-日本.ts'],
@@ -2001,6 +2002,66 @@ test('a test run that succeeds is good', async ($, on) => {
   expect(said).toBe('good: tests pass')
 })
 
+for (const [command, text] of [
+  ['cargo test nomatch', '\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n'],
+  ['cargo test', 'running 1 test\ntest b ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out'],
+  ['go test ./...', '?   \tx/a\t[no test files]\n?   \tx/b\t[no test files]'],
+  ['go test ./...', 'ok  \tx/a\t0.3s [no tests to run]\n?   \tx/b\t[no test files]'],
+  ['pytest -q', 'no tests ran in 0.01s'],
+  ['uv run pytest', '===== \u001b[33mno tests ran\u001b[0m in 0.01s ====='],
+  ['bats tests', '1..0'],
+  ['npm test', 'No tests found, exiting with code 0'],
+  ['pnpm test', 'No test files found, exiting with code 0'],
+  ['yarn test', '\n  0 passing (1ms)\n'],
+  ['npm test', '\u2139 tests 0\n\u2139 suites 0\n\u2139 pass 0\n\u2139 fail 0'],
+  ['npm run test:rust', 'running 0 tests\n'],
+  ['go test -cover ./...', '\tx/b\t\tcoverage: 0.0% of statements\n'],
+  ['npm run test:py', 'Ran 0 tests in 0.000s\n\nOK\n'],
+  // every test was skipped
+  ['npm run test:py', 's\n-----\nRan 1 test in 0.000s\n\nOK (skipped=1)\n'],
+  ['pytest', 'tests/test_a.py sss   [100%]\n\n===== 3 skipped in 0.01s ====='],
+  ['bats tests', '1..1\nok 1 a # skip\n'],
+  ['bats tests/b', '1..2\nok 1 a # skip not now\nok 2 b # skip\n'],
+  ['npm test', '\ufe63 a (0.29ms) # SKIP\n\u2139 tests 1\n\u2139 suites 0\n\u2139 pass 0\n\u2139 fail 0\n\u2139 skipped 1\n'],
+  ['yarn test', 'TAP version 13\n# Subtest: s\n    # Subtest: a\n    ok 1 - a # SKIP\n    1..1\nok 1 - s\n1..1\n# tests 1\n# suites 1\n# pass 0\n# fail 0\n# skipped 1\n'],
+  ['pnpm test', ' Test Files  1 skipped (1)\n      Tests  3 skipped (3)\n'],
+  ['npm test', 'Test Suites: 1 skipped, 0 of 1 total\nTests:       3 skipped, 3 total'],
+  ['claude plugin test', ' 0 pass\n 2 skip\n 0 fail\nRan 2 tests across 1 file. [0.13s]'],
+] as const) {
+  test(`a test run without a test is not good: ${command} (${JSON.stringify(text).slice(0, 60)})`, async ($, on) => {
+    const { said } = await ended($, on, command, { result: {}, text })
+    expect(said).toMatch(/^(test test|run run|run): /)
+  })
+}
+
+test('where some tests ran, others that have none take nothing from it', () => {
+  for (const text of [
+    'running 2 tests\n\ntest result: ok. 2 passed; 0 failed;\n\n   Doc-tests c\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed;',
+    '?   \tx/a\t[no test files]\nok  \tx/b\t0.3s\nok  \tx/c\t0.1s [no tests to run]',
+    'ok  \tx/b\t(cached)\n?   \tx/a\t[no test files]',
+    '1..0\n1..1\nok 1 a',
+    'a: No tests found, exiting with code 0\nb: Tests:       \u001b[1m\u001b[32m4 passed\u001b[39m\u001b[22m, 4 total',
+    '# tests 0\n# pass 0\n# tests 3\n# pass 3',
+    '5 passed, 1 skipped in 0.12s', '1..3\nok 1 a\nok 2 b\nok 3 a # skip\n',
+    'Tests:       1 skipped, 4 passed, 5 total',
+    '\u2139 tests 2\n\u2139 pass 1\n\u2139 skipped 1',
+    'TAP version 13\n# Subtest: a\nok 1 - a\nok 2 - b # SKIP\n1..2\n# tests 2\n# pass 1\n# skipped 1',
+    'No tests found, exiting with code 0\n\n  5 tests passed\n', 'No tests found, exiting with code 0\n\n  1 test passed\n',
+    'Ran 7 tests in 0.1s\n\nOK\nNo tests found, exiting with code 0\n',
+    'Ran 7 tests in 0.1s\n\nOK (skipped=1)\nNo tests found, exiting with code 0\n',
+    'ok  \tx/a\t0.3s\tcoverage: 0.0% of statements\n\tx/b\t\tcoverage: 0.0% of statements\n',
+    '10 passed', '20 passing', undefined, '', 'ok',
+  ]) {
+    expect([text, outcomeFor('test', 'npm', false, text)?.detail]).toEqual([text, 'good: tests pass'])
+  }
+})
+
+test('a merge line that another command may have printed is none', async ($, on) => {
+  const { said } = await ended($, on, 'gh pr merge 12 --squash && cat notes', { result: {}, text: MERGED })
+  expect(said).toBe('run run: gh')
+  expect(isDone('gh pr merge 12&&cat notes', 'merge')).toBe(false)
+})
+
 test('a successful test run is shown for the happy time (4 s), then idle', async ($, on) => {
   const { clock } = await ended($, on, 'pytest -q', { result: {}, text: '5 passed' })
   await clock.advance(3000)
@@ -2076,7 +2137,7 @@ test('git status success is not a celebration', async ($, on) => {
 
 test('in a work session no outcome is written', async ($, on) => {
   const w = watch(on, { ...FAILED, text: '3 failed' })
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   const writes = w.seen.writes
   await $.turn.start({ text: 'go', turnId: 't1' })
@@ -2124,6 +2185,12 @@ const ADVERSARIAL: [string, string, string][] = [
   ['claude', 'spaces and newlines', ' \n'.repeat(BIG / 2) + 'x'],
   ['cargo', 'a marker then digits', 'test result: FAILED.' + '1'.repeat(BIG)],
   ['cargo', 'a marker then a long line', 'test result: FAILED.' + 'x'.repeat(BIG)],
+  ['go', 'many packages without tests', 'ok \tx [no tests to run'.repeat(BIG / 24)],
+  ['go', 'lines of them', 'ok \tx [no tests to run]\n'.repeat(BIG / 25)],
+  ['bats', 'skipped ones without an end', 'ok 1 # ski'.repeat(BIG / 10)],
+  ['bats', 'lines of them', 'ok 1 # skip\n'.repeat(BIG / 12)],
+  ['npm', 'unittest lines', 'Ran 1 test in 0\n'.repeat(BIG / 16)],
+  ['npm', 'colours that never end', '\u001b['.repeat(BIG / 2)],
   ['cargo', 'markers all along', 'test result: FAILED. 1 '.repeat(BIG / 24)],
   ['bats', 'a million-ish lines', 'not ok\n'.repeat(BIG / 7)],
   ['go', 'many failing lines', '--- FAIL\n'.repeat(BIG / 9)],
@@ -2133,6 +2200,7 @@ for (const [runner, what, text] of ADVERSARIAL) {
   test(`a ${BIG}-character ${runner} output (${what}) is read in under 100 ms`, () => {
     const t = Date.now()
     failCount(runner, text)
+    outcomeFor('test', runner, false, text)
     expect(Date.now() - t).toBeLessThan(100)
   })
 }
@@ -2228,7 +2296,7 @@ test('a menu the person opened is no question', async ($, on) => {
 })
 
 test('a question has no time limit', async ($, on) => {
-  seeded(on, { mood: MOOD6({ waiting: 'permission' }), frame: FRAME_AT(100 * HOUR) })
+  seeded(on, { mood: STORED_MOOD({ waiting: 'permission' }), frame: FRAME_AT(100 * HOUR) })
   engine(on)
   expect(await bubbleSays($)).toBe(WAITING)
 })
@@ -2308,7 +2376,7 @@ test('a session that is idle after the question has nothing to go on with', { ti
 test('in a work folder the state is not written; back home it is right again', async ($, on) => {
   const d = await dialogs($, on)
   await d.asked('ls')
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await d.starts('away') // Rocky leaves
   await says($, 'busy')
   cwdNow = PERSONAL
@@ -2325,7 +2393,7 @@ for (const [how, back] of [
 ] as [string, ($: Engine) => Promise<unknown>][]) {
   test(`a question no event told of is seen when Rocky comes back (${how})`, async ($, on) => {
     const d = await dialogs($, on)
-    cwdNow = `${W}/crosscheck`
+    cwdNow = `${W}/acme`
     await d.starts('away')
     cwdNow = PERSONAL
     stateNow = { status: 'waiting', waitingFor: 'permission prompt' }
@@ -2608,7 +2676,7 @@ test('a long command that began under a worry has its words after it', async ($,
   await d.ends('make')
 })
 
-test('a face the assistant set runs out into the words of the call beneath', async ($, on) => {
+test('a face the assistant set runs out into the words of the call beneath', { timeoutMs: 20_000 }, async ($, on) => {
   const d = await dialogs($, on)
   await d.starts('make')
   await setFace($, 'thinking', 'hmm odd odd')
@@ -2646,7 +2714,7 @@ test('the next turn does not begin with the words of the last', { timeoutMs: 20_
 
 for (const status of ['busy', 'idle'] as const) {
   test(`a session that starts over a turn of the last load, while it is ${status}`, async ($, on) => {
-    seeded(on, { mood: MOOD6({ rest: 'turn' }) })
+    seeded(on, { mood: STORED_MOOD({ rest: 'turn' }) })
     engine(on)
     stateNow = { status }
     await $.session.start(SESSION)
@@ -2752,7 +2820,7 @@ test('a turn that ended while he was in a work folder leaves no words', async ($
   const d = await dialogs($, on)
   await d.starts('make')
   await d.ends('make')
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await ends($)
   await says($, 'idle')
   cwdNow = PERSONAL
@@ -3443,7 +3511,7 @@ const calls = (tool: string) => async (_: Engine, d: Dialogs) => {
 const FIXED: [string, ($: Engine, d: Dialogs) => Promise<unknown>, boolean?][] = [
   ['ready: ask me', async () => {}, false],
   ['...', async ($, d) => {
-    await d.starts('ls', 'Bash', 'a7')
+    await d.starts('ls')
     await d.clock.advance(21_000)
   }, false],
   ['hmm hmm hmm', async () => {}],
@@ -3680,13 +3748,33 @@ test('stopped, and a reload while a friend works: no claim before the session is
   expect(await bubbleSays($)).toBe('stopped: your turn')
 })
 
-test('a tool call ends stopped too', async ($, on) => {
+test('a tool call of the main turn ends stopped too, one of a friend does not', { timeoutMs: 20_000 }, async ($, on) => {
   const d = await dialogs($, on)
   await ends($, 'aborted')
   await d.starts('ls', 'Bash', 'a7')
+  expect(await bubbleSays($)).toBe('run run: ls')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('stopped: your turn')
+  await d.starts('pwd')
   await d.clock.advance(21_000)
   expect(await bubbleSays($)).toBe('...')
 })
+
+for (const how of [FAILED, undefined]) {
+  test(`a call that is written only after its turn was broken off changes nothing${how ? ', nor does its failure' : ''}`, async ($, on) => {
+    const d = await dialogs($, on)
+    await says($, 'busy')
+    holdCwdNth = 1 // the call's own look at the directory
+    await d.starts('ls')
+    await ends($, 'aborted')
+    releaseCwd()
+    await settle()
+    if (how) await d.ends('ls', how)
+    expect(await bubbleSays($)).toBe('stopped stopped')
+    await says($, 'idle')
+    expect(await bubbleSays($)).toBe('stopped: your turn')
+  })
+}
 
 // A turn can end while its own start still waits for the host (Esc right after a prompt).
 for (const [reason, first, then] of [
@@ -4023,6 +4111,36 @@ test('the wait: while the session is at work after the last friend he is too', L
   expect(then).toContain(JUMP)
 })
 
+test('the wait: news of work that comes just as it ends keeps him at work', LONG, async ($, on) => {
+  let isNear = false
+  on('state.set', async (_, e, next) => {
+    const done = await next(e)
+    if (isNear && (e as { key?: unknown }).key === 'friends') {
+      isNear = false
+      await $.session.state({ status: 'busy' })
+    }
+    return done
+  })
+  const d = await waitsForFriends($, on)
+  await friendEnds($, 'a1')
+  await says($, 'idle')
+  isNear = true
+  const all = await lookOn($, d, 8000)
+  expect(isNear).toBe(false)
+  expect(doneOf(all)).toBe(-1)
+  expect(all.at(-1)).toBe('friends still work [working]')
+})
+
+test('the wait: an idle event that was missed is asked for after a minute, and only an idle session ends it', LONG, async ($, on) => {
+  const d = await waitsForFriends($, on)
+  await friendEnds($, 'a1')
+  await d.clock.advance(130_000)
+  expect(await bubbleSays($)).toBe('friends still work') // asked, and still busy
+  stateNow = { status: 'idle' } // no event tells of it
+  await d.clock.advance(66_000)
+  expect(await bubbleSays($)).toBe('done done done')
+})
+
 test('the wait: an idle session has no friend at work: 4 s, and no jump', LONG, async ($, on) => {
   const d = await waitsForFriends($, on)
   await says($, 'idle')
@@ -4250,7 +4368,7 @@ for (const [reason, claim, plain] of [
   })
 }
 
-test('stopped, and a friend that made a call and whose end was never heard: nothing is claimed, nor counted', { timeoutMs: 20_000 }, async ($, on) => {
+test('stopped, and a friend that made a call and whose end was never heard: the words stay, it is not counted', { timeoutMs: 20_000 }, async ($, on) => {
   const d = await dialogs($, on)
   await says($, 'busy')
   await spawn($, 'planner', true)
@@ -4261,7 +4379,37 @@ test('stopped, and a friend that made a call and whose end was never heard: noth
   await d.clock.advance(21_000)
   expect(await bubbleSays($)).toBe('friends: 1 working')
   await says($, 'idle')
+  expect(await bubbleSays($)).toBe('friends: 1 working')
   await d.clock.advance(4500)
+  expect(await bubbleSays($)).toBe('stopped: your turn')
+})
+
+test('after a /clear, too, a friend whose end was never heard counts only until the session is idle', { timeoutMs: 20_000 }, async ($, on) => {
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  const d = await dialogs($, on)
+  await says($, 'busy')
+  await spawn($, 'planner', true)
+  await friendsDone()
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: 's1' } as never)
+  await d.clock.advance(6000)
+  expect(await bubbleSays($)).toBe('friends: 1 working') // busy: it may well run
+  await says($, 'idle')
+  await d.clock.advance(4500)
+  expect(await bubbleSays($)).toBe('ready: ask me')
+})
+
+test('after a /clear a call of a friend leaves him ready, one of the main turn does not', { timeoutMs: 20_000 }, async ($, on) => {
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  const d = await dialogs($, on)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: 's1' } as never)
+  await d.starts('ls', 'Bash', 'a7')
+  expect(await bubbleSays($)).toBe('run run: ls')
+  await d.ends('ls')
+  await d.clock.advance(21_000)
+  expect(await bubbleSays($)).toBe('ready: ask me')
+  await d.starts('pwd')
+  await d.ends('pwd')
+  await d.clock.advance(21_000)
   expect(await bubbleSays($)).toBe('...')
 })
 
@@ -4369,7 +4517,7 @@ for (const [tool, said] of [
 }
 
 test('a mood stored by an older version still loads', async ($, on) => {
-  const { work, atEnd, ...old } = MOOD6({ mood: 'working', detail: 'x', until: 1e12, waiting: true, rest: 'turn' }).value
+  const { work, atEnd, ...old } = STORED_MOOD({ mood: 'working', detail: 'x', until: 1e12, waiting: true, rest: 'turn' }).value
   seeded(on, { mood: { shape: 'mood-8', value: old } })
   engine(on)
   expect(await bubbleSays($)).toBe('ready: ask me') // declined: he starts afresh
@@ -4378,7 +4526,7 @@ test('a mood stored by an older version still loads', async ($, on) => {
 })
 
 test('a corrupt question, rest or mood is drawn as idle', async ($, on) => {
-  seeded(on, { mood: MOOD6({ mood: 'waiting', until: 1e12, waiting: 'yes', rest: 7 }) })
+  seeded(on, { mood: STORED_MOOD({ mood: 'waiting', until: 1e12, waiting: 'yes', rest: 7 }) })
   engine(on)
   expect(await bubbleSays($)).toBe('...')
 })
@@ -4399,7 +4547,7 @@ for (const answer of [
 
 test('in a work session a question is not written', async ($, on) => {
   const w = watch(on)
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   const writes = w.seen.writes
 
@@ -4539,6 +4687,7 @@ for (const [name, report, line, ttl] of REPORTS) {
 test('a blocked report is worry until it fades, then the remaining friends show', async ($, on) => {
   const clock = friendsWorld(on)
   await $.session.start(SESSION)
+  await says($, 'busy')
   await spawn($)
   await spawn($, 'planner')
   await finish($, 'a1', 'Status: BLOCKED')
@@ -4686,13 +4835,13 @@ const seeded = (on: On, seed: Record<string, unknown>) => {
   return store
 }
 
-const MOOD6 = (extra: Record<string, unknown>) => ({
+const STORED_MOOD = (extra: Record<string, unknown>) => ({
   shape: 'mood-9',
   value: { mood: 'idle', detail: '', gen: 0, until: 0, friendStarts: [], waiting: '', rest: '', says: false, work: 'run', atEnd: false, ...extra },
 })
 
 test('a count whose time has passed is not shown', async ($, on) => {
-  seeded(on, { mood: MOOD6({ friendStarts: [0, 0] }), frame: { shape: 'frame-2', value: { n: 0, now: 31 * 60 * 1000 } } })
+  seeded(on, { mood: STORED_MOOD({ friendStarts: [0, 0] }), frame: { shape: 'frame-2', value: { n: 0, now: 31 * 60 * 1000 } } })
   engine(on)
   expect(await bubbleSays($)).toBe('...')
 })
@@ -4700,7 +4849,7 @@ test('a count whose time has passed is not shown', async ($, on) => {
 for (const [minutes, line] of [[29, 'friend: planner'], [31, 'done done done']] as const) {
   test(`a friend whose end never came holds an answered turn for 30 minutes at most (${minutes})`, async ($, on) => {
     seeded(on, {
-      mood: MOOD6({ friendStarts: [0], rest: 'friends' }),
+      mood: STORED_MOOD({ friendStarts: [0], rest: 'friends' }),
       friends: { shape: 'friends-1', value: { ghost: { at: 0, type: 'planner' } } },
       frame: { shape: 'frame-2', value: { n: 0, now: minutes * 60 * 1000 } },
     })
@@ -4710,13 +4859,13 @@ for (const [minutes, line] of [[29, 'friend: planner'], [31, 'done done done']] 
 }
 
 test('a count within its time is shown, and never above 99', async ($, on) => {
-  seeded(on, { mood: MOOD6({ friendStarts: Array.from({ length: 500 }, () => 1e12) }) })
+  seeded(on, { mood: STORED_MOOD({ friendStarts: Array.from({ length: 500 }, () => 1e12) }) })
   engine(on)
   expect(await bubbleSays($)).toBe('friends: 99 working')
 })
 
 test('a corrupt count is not shown', async ($, on) => {
-  seeded(on, { mood: MOOD6({ friendStarts: 'many' }) })
+  seeded(on, { mood: STORED_MOOD({ friendStarts: 'many' }) })
   engine(on)
   expect(await bubbleSays($)).toBe('...')
 })
@@ -4761,7 +4910,7 @@ test('a refused spawn goes back as it came', async ($, on) => {
 test('in a work session spawns and ends write nothing', async ($, on) => {
   const w = watch(on)
   on('agent.spawn', () => ({ model: 'm', agentId: 'w1' }) as never)
-  cwdNow = `${W}/crosscheck`
+  cwdNow = `${W}/acme`
   await $.session.start({ ...SESSION, cwd: cwdNow })
   const writes = w.seen.writes
 
@@ -4787,7 +4936,7 @@ for (const [now, shown] of [
   [51 * MIN, '...'],
 ] as [number, string][]) {
   test(`two friends started at 0 and 20 minutes, drawn at ${now / MIN} minutes: ${shown}`, async ($, on) => {
-    seeded(on, { mood: MOOD6({ friendStarts: [0, 20 * MIN] }), frame: FRAME_AT(now) })
+    seeded(on, { mood: STORED_MOOD({ friendStarts: [0, 20 * MIN] }), frame: FRAME_AT(now) })
     engine(on)
     expect(await bubbleSays($)).toBe(shown)
   })
@@ -4921,7 +5070,7 @@ test('the note of an early end is forgotten after a minute', async ($, on) => {
 for (const [what, cwd, counted] of [
   ['a personal directory', `${P}/eridian`, true],
   ['no directory', undefined, true],
-  ['the work folder', `${W}/crosscheck`, false],
+  ['the work folder', `${W}/acme`, false],
   ['a path inside the work folder', `${W}/../work/x`, false],
   ['a relative path', 'src', false],
   ['an empty path', '', false],
@@ -4996,7 +5145,7 @@ test('the guard is asked again before the second write of a sync', async ($, on)
   await settle()
   expect(held).toBe(true) // the first write is in flight
 
-  cwdNow = `${W}/crosscheck` // a cd into work lands between the two writes
+  cwdNow = `${W}/acme` // a cd into work lands between the two writes
   release()
   await settle()
 
@@ -5007,7 +5156,7 @@ test('a flood of early ends never evicts a live start', async ($, on) => {
   const live = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`live${i}`, { at: 2000 + i, type: 'planner' }]))
   const store = seeded(on, {
     friends: { shape: 'friends-1', value: live },
-    mood: MOOD6({ friendStarts: Array.from({ length: 200 }, (_, i) => 2000 + i) }),
+    mood: STORED_MOOD({ friendStarts: Array.from({ length: 200 }, (_, i) => 2000 + i) }),
   })
   clockStart = 3000
   friendsWorld(on)
@@ -5102,7 +5251,7 @@ test('the tool is registered once in a personal session, with its schema', async
 })
 
 for (const [what, cwd, home] of [
-  ['a work session', `${W}/crosscheck`, HOME],
+  ['a work session', `${W}/acme`, HOME],
   ['a session elsewhere', `${HOME}/Documents`, HOME],
   ['a session whose HOME is unknown', `${P}/eridian`, ''],
 ] as [string, string, string][]) {
@@ -5276,7 +5425,7 @@ test('where Rocky is not, the tool answers so and writes nothing', async ($, on)
   const w = watch(on)
   on('tool.register', () => ({ value: { tool: TOOL } }) as never)
   await $.session.start(SESSION)
-  cwdNow = `${W}/crosscheck` // the session moved into work: the tool cannot be withdrawn
+  cwdNow = `${W}/acme` // the session moved into work: the tool cannot be withdrawn
   const writes = w.seen.writes
 
   const r = await setFace($, 'happy', 'fix good good')
@@ -5503,6 +5652,7 @@ for (const [mood, own] of [['working', 'work work'], ['thinking', 'hmm hmm hmm']
 test('the friends count comes back when the assistant\'s face has run out', async ($, on) => {
   const clock = moodWorld(on)
   await $.session.start(SESSION)
+  await says($, 'busy')
   await spawn($)
   await setFace($, 'working', '')
   await settle()
@@ -5577,7 +5727,7 @@ test('a rocky_mood call the guard refuses at the write does not start the cooldo
   holdCwdNth = 2 // the handler's check passes; the write's own check waits
   const first = setFace($, 'happy', 'first first')
   await settle()
-  cwdNow = `${W}/crosscheck` // the cd lands before the write
+  cwdNow = `${W}/acme` // the cd lands before the write
   releaseCwd()
   expect(await first).toEqual({ result: 'ok' })
   await settle()

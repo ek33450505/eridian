@@ -23,12 +23,13 @@ export const POWER = {
   blurredFps: 10,
   /** The most on battery. */
   batteryFps: 15,
-  /** GPU milliseconds for a frame. 12 is also what the helper starts with. */
-  mainsBudgetMs: 12,
-  batteryBudgetMs: 8,
+  /** GPU milliseconds for a frame: 20 rays for a pixel on a fast Mac. More costs twice the power, and looks the same. */
+  budgetMs: 8,
   /** Idle this long with no change: the helper rests, which frees most of its memory. */
   idlePauseMs: 45_000,
   blurredPauseMs: 20_000,
+  /** The terminal does not tell its focus, and a turn has had no news for this long: nobody looks on. */
+  unknownPauseMs: 30 * 60_000,
   /** How old the answer about the battery may get. */
   batteryCheckMs: 60_000,
 } as const
@@ -39,7 +40,10 @@ export const RESTARTS = { max: 3, windowMs: 5 * 60_000 } as const
 /** With reduced motion: how long he gets to reach a new pose, which is then shown as a still picture. */
 export const STILL_SETTLE_MS = 1200
 
-export type Focus = 'focused' | 'blurred' | 'unknown'
+/** The budget the helper has until it is told another one. */
+const FIRST_BUDGET_MS = 12
+
+type Focus = 'focused' | 'blurred' | 'unknown'
 export type Plan = { mood: HelperMood; fps: number; budget: number; paused: boolean }
 type Size = { width: number; height: number }
 
@@ -60,11 +64,12 @@ export const planFor = (now: {
     (now.mood === 'waiting' && now.quietMs >= POWER.waitingActiveMs) ||
     (isRunning && now.quietMs >= POWER.runningActiveMs)
   const fps = blurred ? POWER.blurredFps : calm ? POWER.idleFps : POWER.activeFps
-  const rest = blurred ? POWER.blurredPauseMs : isRunning ? Infinity : POWER.idlePauseMs
+  const longest = now.focus === 'unknown' ? POWER.unknownPauseMs : Infinity
+  const rest = blurred ? POWER.blurredPauseMs : isRunning ? longest : POWER.idlePauseMs
   return {
     mood: now.mood,
     fps: now.battery ? Math.min(fps, POWER.batteryFps) : fps,
-    budget: now.battery ? POWER.batteryBudgetMs : POWER.mainsBudgetMs,
+    budget: POWER.budgetMs,
     // Twice the settling time: the still picture is taken in the second half.
     paused: now.still ? now.quietMs >= 2 * STILL_SETTLE_MS : calm && now.quietMs >= rest,
   }
@@ -84,7 +89,7 @@ export const commandsFor = (from: (Plan & Size) | undefined, to: Plan & Size): s
     .map(line => `${line}\n`)
     .join('')
 
-export type FrameLine = Size & { slot: number; n: number }
+type FrameLine = Size & { slot: number; n: number }
 
 // The helper takes 64 to 1024 pixels a side and draws at most 640 x 640 of them.
 const MIN_SIDE = 64
@@ -164,7 +169,7 @@ export const deadFolders = (
     .map(({ name }) => name)
 
 /** The command without anything of the session's environment: no tokens, and no PATH with another `swiftc`. */
-export const withOnly = (variables: Readonly<Record<string, string | undefined>>, command: readonly string[]) => [
+const withOnly = (variables: Readonly<Record<string, string | undefined>>, command: readonly string[]) => [
   '/usr/bin/env',
   '-i',
   ...Object.entries(variables).flatMap(([name, value]) => (value === undefined ? [] : [`${name}=${value}`])),
@@ -196,7 +201,7 @@ const DAY_MS = 24 * 60 * 60_000
 const NO_GPU = 3
 const FRAME_FILES = ['0', '1', '2', '3', '4', '5', 'next'].map(name => `${name}.rgba`)
 
-export type Picture = Size & { file: string; format: 'rgba'; generation: number }
+type Picture = Size & { file: string; format: 'rgba'; generation: number }
 
 export type LiveDollar = StateDollar &
   Pick<EngineInterface, 'process' | 'fs' | 'settings' | 'clock' | 'session' | 'env'> & {
@@ -232,7 +237,7 @@ type Home = { data: string; pid: string }
 type Place = Home & { program: string }
 
 /** What a draw of the pane asks for. `change` differs whenever Rocky changed. */
-export type Wanted = { mood: HelperMood; change: string; size: Size }
+type Wanted = { mood: HelperMood; change: string; size: Size }
 
 /** What the pane does for the helper. */
 export type PaneSide = {
@@ -255,7 +260,7 @@ type Lent = {
   tidy: () => void
 }
 let lent: Lent | undefined
-// Children that could not be closed, because the `$` at hand was aborted. The next ticker does it.
+// Children that could not be closed, because the `$` at hand was aborted. The next ticker does it, or `stopLive`.
 const unclosed = new Set<Child>()
 let pane: PaneSide | undefined
 let off = false // for the rest of the session
@@ -264,6 +269,7 @@ let helper: Helper | undefined
 let starting: Promise<void> | undefined
 let leaving: Promise<void> | undefined
 let crashes: number[] = []
+let aborts: number[] = [] // the starts that were aborted: they wait, but he is not given up for them
 let place: Place | undefined
 let hasSwept = false
 let isTidied = false
@@ -286,7 +292,7 @@ function giveUp($: LiveDollar, why: string) {
 }
 
 // One line in the debug log for what goes wrong without the person noticing.
-function note($: LiveDollar, what: string) {
+export function note($: LiveDollar, what: string) {
   $.ui.log(`rocky-buddy: ${what}`, { to: 'debug' })
 }
 
@@ -301,6 +307,16 @@ async function close($: LiveDollar, token: Child) {
     unclosed.add(token)
   }
 }
+
+// A new helper waits for this.
+function closeLeft($: LiveDollar) {
+  if (unclosed.size === 0) return
+  const left = [...unclosed]
+  unclosed.clear()
+  leaving = Promise.all([leaving, ...left.map(token => close($, token))]).then(() => {})
+}
+
+const withNow = (times: readonly number[]) => [...times, now].slice(-RESTARTS.max - 1)
 
 // Tells the helper what is new. If that is lost, the next stamp tells it everything, as it is by then.
 function steer(isStamp = false) {
@@ -388,7 +404,7 @@ async function listen($: LiveDollar, h: Helper) {
   // It died, or Claude Code is leaving: that ends the helper before `session.end` is heard.
   helper = undefined
   leaving = removeFrames($, h.folder).catch(() => {})
-  crashes = [...crashes, now].slice(-RESTARTS.max - 1)
+  crashes = withNow(crashes)
   if (code === NO_GPU) giveUp($, 'this GPU cannot draw him')
   else if (!mayRestart(crashes, now)) giveUp($, `the helper keeps ending (${code}) ${complaint}`)
   else note($, `the helper ended (${code}) ${complaint}`)
@@ -560,7 +576,7 @@ async function start($: LiveDollar) {
     '--out', folder, '--width', `${size.width}`, '--height', `${size.height}`, '--fps', `${POWER.activeFps}`,
   ]
   const { token } = await $.process.open({ argv: withOnly({}, command), cwd: data })
-  const sent = { mood: 'idle', fps: POWER.activeFps, budget: POWER.mainsBudgetMs, paused: false, ...size } as const
+  const sent = { mood: 'idle', fps: POWER.activeFps, budget: FIRST_BUDGET_MS, paused: false, ...size } as const
   let isGone = () => {}
   const h: Helper = {
     token, folder, sent, isUnsure: false, losses: 0, rest: '', isShowing: false, refusals: 0, unwatched: 0,
@@ -580,7 +596,8 @@ export function lendLive($: LiveDollar, side: PaneSide) {
   pane = side
   lent = {
     start: () => start($).catch(error => {
-      if (!isAborted(error)) giveUp($, String(error)) // else the next draw tries again
+      if (!isAborted(error)) return giveUp($, String(error))
+      aborts = withNow(aborts) // the next draw tries again, but not for ever
     }),
     send: async (token, text) => {
       await $.process.send({ token, text })
@@ -588,10 +605,7 @@ export function lendLive($: LiveDollar, side: PaneSide) {
     close: async token => $.process.close({ token }),
     tidy: () => tidy($),
   }
-  const left = [...unclosed]
-  unclosed.clear()
-  // A new helper waits for this.
-  if (left.length > 0) leaving = Promise.all([leaving, ...left.map(token => close($, token))]).then(() => {})
+  closeLeft($)
 }
 
 /** A draw of the pane with the option off: nothing is built or drawn, but old files go and the motion setting counts. */
@@ -618,7 +632,7 @@ export function wantLive(next: Wanted) {
   }
   wanted = next
   if (helper) return steer()
-  if (starting || !lent) return
+  if (starting || !lent || !mayRestart(aborts, now)) return
   starting = lent.start().finally(() => {
     starting = undefined
   })
@@ -649,14 +663,17 @@ export async function stopLive($: LiveDollar, isOver = false) {
     await close($, builder)
     await starting // it clears up
   }
+  closeLeft($)
   const h = helper
   helper = undefined
   if (!h) return leaving
+  const others = leaving
   leaving = (async () => {
     await $.process.send({ token: h.token, text: 'quit\n' }).catch(() => {})
     await Promise.race([h.gone, $.clock.sleep(LEAVE_MS).catch(() => {})])
     await close($, h.token) // had it left already, this does nothing
     await removeFrames($, h.folder).catch(() => {}) // a later session clears it
+    await others
   })()
   return leaving
 }
@@ -671,4 +688,5 @@ export const isMotionReduced = () => still
 export const renewLive = () => {
   off = false
   crashes = []
+  aborts = []
 }

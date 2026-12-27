@@ -69,14 +69,14 @@ describe('power', () => {
 
   test('30 while something happens, 15 when idle', () => {
     for (const mood of ['thinking', 'working read', 'working search', 'working edit', 'working run', 'stumble', 'worry', 'nod', 'happy'] as const) {
-      expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 30, budget: POWER.mainsBudgetMs, paused: false })
+      expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 30, budget: POWER.budgetMs, paused: false })
     }
     expect(planFor(calm).fps).toBe(15)
   })
 
   test('idle for 45 s pauses, and so do done and stopped; a mood that lasts never does', () => {
     for (const mood of ['idle', 'done', 'stopped'] as const) {
-      expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 15, budget: POWER.mainsBudgetMs, paused: false })
+      expect(planFor({ ...calm, mood })).toEqual({ mood, fps: 15, budget: POWER.budgetMs, paused: false })
       expect(planFor({ ...calm, mood, quietMs: 44_999 }).paused).toBe(false)
       expect(planFor({ ...calm, mood, quietMs: 45_000 }).paused).toBe(true)
     }
@@ -85,7 +85,7 @@ describe('power', () => {
 
   test('a question gets 30 at first, then what idle gets: 15, and rest', () => {
     const asked = { ...calm, mood: 'waiting' } as const
-    expect(planFor(asked)).toEqual({ mood: 'waiting', fps: 30, budget: POWER.mainsBudgetMs, paused: false })
+    expect(planFor(asked)).toEqual({ mood: 'waiting', fps: 30, budget: POWER.budgetMs, paused: false })
     expect(planFor({ ...asked, quietMs: 4999 }).fps).toBe(30)
     expect(planFor({ ...asked, quietMs: 5000 })).toMatchObject({ fps: 15, paused: false })
     expect(planFor({ ...asked, quietMs: 44_999 }).paused).toBe(false)
@@ -97,9 +97,7 @@ describe('power', () => {
     const running = { ...calm, mood: 'working run' } as const
     expect(planFor({ ...running, quietMs: 4999 }).fps).toBe(30)
     expect(planFor({ ...running, quietMs: 5000 }).fps).toBe(15)
-    for (const focus of ['focused', 'unknown'] as const) {
-      expect(planFor({ ...running, focus, quietMs: 3_600_000 })).toMatchObject({ fps: 15, paused: false })
-    }
+    expect(planFor({ ...running, quietMs: 3_600_000 })).toMatchObject({ fps: 15, paused: false })
     expect(planFor({ ...running, focus: 'blurred', quietMs: 19_999 })).toMatchObject({ fps: 10, paused: false })
     expect(planFor({ ...running, focus: 'blurred', quietMs: 20_000 })).toMatchObject({ fps: 10, paused: true })
     expect(planFor({ ...calm, mood: 'working edit', quietMs: 19_000 }).fps).toBe(30)
@@ -113,12 +111,16 @@ describe('power', () => {
     expect(planFor({ ...away, quietMs: 20_000 }).paused).toBe(true)
   })
 
-  test('a terminal that does not tell its focus counts as focused', () => {
-    expect(planFor({ ...calm, mood: 'working run', focus: 'unknown' }).fps).toBe(30)
+  test('a terminal that does not tell its focus counts as focused, but not for a whole night', () => {
+    const running = { ...calm, mood: 'working run', focus: 'unknown' } as const
+    expect(planFor(running).fps).toBe(30)
+    expect(planFor({ ...running, quietMs: 1_799_999 })).toMatchObject({ fps: 15, paused: false })
+    expect(planFor({ ...running, quietMs: 1_800_000 }).paused).toBe(true)
+    expect(planFor({ ...calm, focus: 'unknown', quietMs: 45_000 }).paused).toBe(true)
   })
 
-  test('on battery at most 15, with less GPU time', () => {
-    expect(planFor({ ...calm, mood: 'working run', battery: true })).toMatchObject({ fps: 15, budget: 8 })
+  test('on battery at most 15', () => {
+    expect(planFor({ ...calm, mood: 'working run', battery: true }).fps).toBe(15)
     expect(planFor({ ...calm, mood: 'working run', battery: true, focus: 'blurred' }).fps).toBe(10)
   })
 
@@ -533,6 +535,14 @@ test('the pane shows the built-in picture until the first live frame, then that'
   expect(await file()).toBe(`${DATA}/frames/77/0.rgba`)
 })
 
+test('the helper hears of the budget at once, before its first frame', async ($, on) => {
+  const seen = setUp(on)
+  await $.session.start(SESSION)
+  await $.ui.mount(PANE)
+  await settle()
+  expect(seen.helper().told).toEqual(['fps 15', 'budget 8'])
+})
+
 test('it is built once, only with the developer tools, and older builds go', async ($, on) => {
   const files = { 'renderer-old': 2, 'renderer-old.9.new.10': 2, 'renderer-fresh': 0.5, notes: 9 }
   const seen = setUp(on, { files })
@@ -751,7 +761,7 @@ test('a mood that fails late, after a newer one arrived, does not come back', as
   expect(told().slice(before)).toEqual(['mood working run'])
   // What the lost one also said is made good, with the mood of now.
   await w.stamp(ticker.$)
-  expect(told().slice(before + 1)).toEqual(['resume', 'mood working run', 'fps 30', 'budget 12', 'size 384 340'])
+  expect(told().slice(before + 1)).toEqual(['resume', 'mood working run', 'fps 30', 'budget 8', 'size 384 340'])
   await w.stamp(ticker.$)
   expect(told()).toHaveLength(before + 6)
   await stopLive(ticker.$)
@@ -808,6 +818,26 @@ test('a helper that nobody could close is closed by the next ticker, before a ne
   expect(closes()).toBe(before)
   await stopLive(second.$)
   renewLive()
+})
+
+test('nor does it stay when the pane closes before there is a next ticker', async () => {
+  for (const isOver of [false, true]) {
+    const w = world()
+    const ticker = w.dollar('ticker')
+    lendLive(ticker.$, w.side)
+    wants('idle')
+    await settle()
+    await w.stamp(ticker.$)
+    ticker.supersede()
+    await settle()
+    expect(w.helpers.map(helper => helper.isOver)).toEqual([false])
+    const hook = w.dollar('hook')
+    await stopLive(hook.$, isOver)
+    expect(w.helpers.map(helper => helper.isOver)).toEqual([true])
+    await stopLive(hook.$)
+    expect(w.calls.filter(call => call === 'hook close')).toHaveLength(1)
+    renewLive()
+  }
 })
 
 test('a helper that ends with a hook that was interrupted is closed all the same', async () => {
@@ -887,6 +917,7 @@ test('should the `$` of the session\'s start have ended, the hook\'s own does', 
   await w.raise('tool.call', w.dollar('tool').$, { tool: 'Bash', command: 'ls' })
   expect(w.calls).toContain('tool every')
   expect(w.ticks).toHaveLength(1)
+  expect(w.log.filter(line => line.includes("the ticker has a hook's own $"))).toHaveLength(1)
   const last = w.dollar('last')
   await stopLive(last.$)
   renewLive()
@@ -914,6 +945,59 @@ test('a start that was aborted is no reason to give up: the next draw starts him
   renewLive()
 })
 
+test('starts that are aborted again and again are not tried for ever, but later once more', async () => {
+  const w = world()
+  const ended = w.dollar('ended')
+  ended.supersede()
+  const ticker = w.dollar('ticker')
+  await w.stamp(ticker.$)
+  lendLive(ended.$, w.side)
+  const tries = async (draws: number) => {
+    const before = w.calls.filter(call => call === 'ended settings').length
+    for (let i = 0; i < draws; i++) {
+      wants('idle')
+      await settle()
+    }
+    return w.calls.filter(call => call === 'ended settings').length - before
+  }
+  expect(await tries(12)).toBe(1 + RESTARTS.max)
+  expect(w.helpers).toHaveLength(0)
+  // As after crashes, but he is not given up: the next ticker may do better.
+  lendLive(ticker.$, w.side)
+  await w.pass(RESTARTS.windowMs)
+  await w.stamp(ticker.$)
+  wants('idle')
+  await settle()
+  expect(w.helpers).toHaveLength(1)
+  await stopLive(ticker.$)
+  renewLive()
+})
+
+test('starts that were aborted are no crashes: the first crash after them does not give him up', async () => {
+  const w = world()
+  const ended = w.dollar('ended')
+  ended.supersede()
+  const ticker = w.dollar('ticker')
+  await w.stamp(ticker.$)
+  lendLive(ended.$, w.side)
+  for (let i = 0; i < RESTARTS.max; i++) {
+    wants('idle')
+    await settle()
+  }
+  lendLive(ticker.$, w.side)
+  for (let crash = 0; crash <= RESTARTS.max; crash++) {
+    wants('idle')
+    await settle()
+    expect(w.helpers).toHaveLength(crash + 1)
+    expect(w.log.filter(line => line.includes('no live Rocky'))).toEqual([])
+    w.helpers[crash]?.exit(1)
+    await settle()
+  }
+  expect(w.log.filter(line => line.includes('no live Rocky'))).toHaveLength(1) // that is for crashes
+  await stopLive(ticker.$)
+  renewLive()
+})
+
 test('a mood that was lost is told with the next stamp, and with it all the rest', async ($, on) => {
   const seen = setUp(on)
   const { ui, pass } = await open($, seen)
@@ -929,20 +1013,20 @@ test('a mood that was lost is told with the next stamp, and with it all the rest
   await settle()
   expect(seen.losses).toBe(0)
   await pass(415)
-  expect(seen.helper().told.slice(before)).toEqual(['resume', 'mood waiting', 'fps 30', 'budget 12', 'size 384 340'])
+  expect(seen.helper().told.slice(before)).toEqual(['resume', 'mood waiting', 'fps 30', 'budget 8', 'size 384 340'])
   // Once is enough.
   await pass(3000)
   expect(seen.helper().told.slice(before + 5)).toEqual([])
 })
 
-test('a pause that was lost is told again, last', async ($, on) => {
+test('a pause that was lost is told again, last', { timeoutMs: 20_000 }, async ($, on) => {
   const seen = setUp(on)
   const { pass } = await open($, seen)
   await pass(43_000)
   const before = seen.helper().told.length
   seen.losses = 1
   await pass(4000)
-  expect(seen.helper().told.slice(before)).toEqual(['mood idle', 'fps 15', 'budget 12', 'size 384 340', 'pause'])
+  expect(seen.helper().told.slice(before)).toEqual(['mood idle', 'fps 15', 'budget 8', 'size 384 340', 'pause'])
 })
 
 test('a helper that takes nothing any more is not told for ever, and not noted for each time', async ($, on) => {
@@ -963,7 +1047,7 @@ test('a helper that takes nothing any more is not told for ever, and not noted f
   await settle()
   await ui.find({ type: 'Image' })
   await pass(830)
-  expect(seen.helper().told.slice(-5)).toEqual(['resume', 'mood working edit', 'fps 30', 'budget 12', 'size 384 340'])
+  expect(seen.helper().told.slice(-5)).toEqual(['resume', 'mood working edit', 'fps 30', 'budget 8', 'size 384 340'])
 })
 
 // ---- which of his moods the helper is told ----
@@ -998,8 +1082,8 @@ const posing = async ($: Engine, on: On, turn = true) => {
 }
 const call = ($: Engine, tool: string, input: Record<string, unknown> = {}) => $.tool.call({ tool, ...input } as never)
 const face = ($: Engine, mood: string, line = '') => call($, 'mcp__rocky-buddy__rocky_mood', { mood, line })
-const ends = ($: Engine, reason = 'answer') =>
-  $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: reason === 'aborted', reason } as never)
+const ends = ($: Engine, reason = 'answer', turnId = 't1') =>
+  $.turn.complete({ turnId, answer: 'ok', durationMs: 1, isAborted: reason === 'aborted', reason } as never)
 const agentEnds = ($: Engine, answer = 'Status: DONE') =>
   $.turn.complete({ turnId: 'sub', agentId: 'a1', answer, durationMs: 1, isAborted: false, reason: 'answer' } as never)
 const spawns = ($: Engine) => $.agent.spawn({ prompt: 'p', subagentType: 'planner', description: 'd', background: true } as never)
@@ -1283,7 +1367,7 @@ for (const [reason, words] of [['aborted', /stopped stopped/], ['error', /worry:
   })
 }
 
-const swaps = ($: Engine, reason: string) => $.session.end({ reason, sessionId: 's1', resume: 's1' } as never)
+const swaps = ($: Engine, reason: string, sessionId = 's1') => $.session.end({ reason, sessionId, resume: sessionId } as never)
 
 for (const [reason, pose] of [['answer', 'done'], ['aborted', 'stopped'], ['error', 'worry']] as const) {
   test(`a /clear after a turn that ended by ${reason} starts afresh; after a /resume nothing is claimed`, { timeoutMs: 20_000 }, async ($, on) => {
@@ -1294,9 +1378,34 @@ for (const [reason, pose] of [['answer', 'done'], ['aborted', 'stopped'], ['erro
     await swaps($, 'resume')
     expect(await told()).toEqual(['idle'])
     expect(await says(/\.\.\./)).toBe(true)
-    await swaps($, 'clear')
+    await swaps($, 'clear', 's2')
     expect(await told()).toEqual([])
     expect(await says(/ready: ask me/)).toBe(true)
+  })
+}
+
+for (const what of ['is heard after the next turn began', 'is still being written when the next turn begins']) {
+  test(`a /clear that ${what} says nothing of that one`, async ($, on) => {
+    const { seen, told, says } = await posing($, on)
+    await ends($)
+    await told()
+    seen.session = 's2'
+    if (what.startsWith('is heard')) {
+      await $.turn.start({ text: 'more', turnId: 't2' })
+      await swaps($, 'clear')
+    } else {
+      const { promise, go } = later()
+      seen.holds = { nth: 1, until: promise }
+      const clearing = swaps($, 'clear')
+      await settle()
+      await $.turn.start({ text: 'more', turnId: 't2' })
+      go()
+      await clearing
+    }
+    expect((await told()).slice(-1)).toEqual(['thinking'])
+    expect(await says(/hmm hmm hmm/)).toBe(true)
+    await ends($, 'answer', 't2')
+    expect(await told()).toEqual(['happy'])
   })
 }
 
@@ -1583,6 +1692,7 @@ for (const overtaken of [false, true]) {
     const failing = new Promise<void>(resolve => (fail = resolve))
     const { seen, ui, pass } = await posing($, on)
     await call($, 'Bash', { command: 'make' })
+    await settle() // it is written before the turn ends
     await endsUnseen($, seen)
     seen.info = async () => {
       await failing
@@ -1642,7 +1752,40 @@ for (const [what, status, agentId] of [
   })
 }
 
-test('it rests after 45 s of idle and wakes at once', async ($, on) => {
+test('a ticker that slows down because a picture is refused says so, once', async ($, on) => {
+  const seen = setUp(on, { sysname: 'Linux' })
+  seen.pngRefusal = 'no Image of yours is mounted'
+  const { pass } = await open($, seen)
+  await pass(5000)
+  expect(seen.log.filter(line => line.includes('the ticker slows down'))).toEqual([
+    'rocky-buddy: the ticker slows down, no Image of yours is mounted',
+  ])
+})
+
+test('where the focus is not known, a turn that hangs lets him rest after 30 minutes; news wakes him', async () => {
+  const w = world()
+  const ticker = w.dollar('ticker')
+  lendLive(ticker.$, w.side)
+  wants('working run')
+  await settle()
+  const at = async (ms: number, mood: HelperMood = 'working run') => {
+    wants(mood)
+    await pulseLive(ticker.$, NOW + ms)
+    await settle()
+    return w.helpers[0]?.told.at(-1)
+  }
+  await at(0)
+  w.helpers[0]?.frame(0)
+  await settle()
+  expect(await at(1_799_000)).toBe('fps 15')
+  expect(await at(1_801_000)).toBe('pause')
+  await at(1_802_000, 'working edit')
+  expect(w.helpers[0]?.told.slice(-3)).toEqual(['resume', 'mood working edit', 'fps 30'])
+  await stopLive(ticker.$)
+  renewLive()
+})
+
+test('it rests after 45 s of idle and wakes at once', { timeoutMs: 20_000 }, async ($, on) => {
   const seen = setUp(on)
   const { ui, pass } = await open($, seen)
   await pass(43_000)
@@ -1655,7 +1798,7 @@ test('it rests after 45 s of idle and wakes at once', async ($, on) => {
   expect(seen.helper().told.slice(-3)).toEqual(['resume', 'mood thinking', 'fps 30'])
 })
 
-test('a question left open rests, whatever goes on beneath it, and the answer wakes him', async ($, on) => {
+test('a question left open rests, whatever goes on beneath it, and the answer wakes him', { timeoutMs: 20_000 }, async ($, on) => {
   const seen = setUp(on)
   const { ui, pass } = await open($, seen)
   await $.turn.start({ text: 'go', turnId: 't1' })
@@ -1702,7 +1845,7 @@ test('on battery it slows down; that is looked up once a minute, and not while i
   await $.tool.call({ tool: 'Bash', command: 'ls' })
   await pass(5000)
   expect(looks()).toBe(2)
-  expect(seen.helper().told.slice(-2)).toEqual(['fps 15', 'budget 8'])
+  expect(seen.helper().told.slice(-1)).toEqual(['fps 15'])
   seen.info = async () => ({ status: 'idle' })
   await $.session.state({ status: 'idle' }) // the calls told of a turn: it is over
   await pass(66_000) // idle, and then at rest
