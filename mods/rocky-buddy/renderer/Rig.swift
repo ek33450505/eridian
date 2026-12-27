@@ -189,7 +189,7 @@ struct Rig {
   /// What a limb is for. A new goal starts a new trip; within a goal the limb follows its place exactly.
   private enum Goal {
     case ground, tapping, shell, hammer, strike, look, workStone, clutch, sky, raised, carry, behind
-    case low, hanging, close, perch, feel, sift, palm, fold
+    case low, hanging, close, perch, feel, sift, palm, fold, recoil
   }
 
   /// Where a mood wants a limb instead of on the ground.
@@ -210,6 +210,8 @@ struct Rig {
     var carryTime: Vec3
     var duration: Float
     var elapsed: Float = 0
+    /// How long it waits first, for the other arm to get out of its way. What it still moves runs out meanwhile.
+    var delay: Float = 0
     /// How far the path bends up.
     var lift: Float
     /// The part of the trip in which it moves sideways. Before that it only rises, after it only comes down.
@@ -220,20 +222,25 @@ struct Rig {
     var overshoot: Float = 0
     /// How far the path bows out, mostly toward the viewer, so that the elbow passes the shell and not through it.
     var bow = Vec3.zero
+    /// Off at once and at one speed, and not slow at both ends: he starts back.
+    var isSudden = false
+    /// How fast the hand turns on the way.
+    var turn: Float = 5.5
 
-    var progress: Float { min(1, elapsed / duration) }
-    var isOver: Bool { elapsed >= duration * (overshoot > 0 ? 1.3 : 1) }
+    var progress: Float { clamp((elapsed - delay) / duration, 0, 1) }
+    var isOver: Bool { elapsed - delay >= duration * (overshoot > 0 ? 1.3 : 1) }
 
     /// Where the limb is by now, on its way to a goal that may move.
     func position(toward goal: Vec3) -> Vec3 {
       let progress = powf(progress, fall)
-      let along = Rig.ease(
+      let ease = isSudden ? Rig.steady : Rig.ease
+      let along = ease(
         clamp((progress - sideways.lowerBound) / (sideways.upperBound - sideways.lowerBound), 0, 1))
       let way = goal - from
-      var place = from + way * Vec3(along, Rig.ease(progress), along)
+      var place = from + way * Vec3(along, ease(progress), along)
       place.y += lift * Rig.bump(progress)
       place += bow * Rig.bump(progress)
-      place += normalize(way + Vec3(0, 1e-4, 0)) * overshoot * Rig.bump((elapsed / duration - 0.7) / 0.6)
+      place += normalize(way + Vec3(0, 1e-4, 0)) * overshoot * Rig.bump(((elapsed - delay) / duration - 0.7) / 0.6)
       // Starts with slope 1, and ends at zero with slope zero.
       let t = simd_min(Vec3(repeating: 1), elapsed / carryTime)
       let carried = t * (1 - t * t * (6 - t * (8 - 3 * t)))
@@ -278,6 +285,9 @@ struct Rig {
     var goal = Goal.ground
     var wrist: Vec3
     var velocity = Vec3.zero
+    /// Where the wrist really was in the last step, no further away than the arm is long, and how fast.
+    var end = Vec3.zero
+    var endVelocity = Vec3.zero
     /// Where the pose wanted the wrist in the last step.
     var place = Vec3.zero
     var direction = Vec3(0, -1, 0)
@@ -307,6 +317,14 @@ struct Rig {
       case .planted, .unloading: false
       case .travelling(let trip): trip.progress >= 1
       case .holding: true
+      }
+    }
+    /// How far it is on its way to its goal, from 0 to 1.
+    var tripProgress: Float {
+      switch mode {
+      case .planted, .unloading: 0
+      case .travelling(let trip): trip.progress
+      case .holding: 1
       }
     }
   }
@@ -533,16 +551,6 @@ struct Rig {
   /// Hard blows since it was fresh.
   private var blows = 0
   private var stage: Int { Rig.stageBlows.lastIndex { $0 <= blows }.map { $0 + 1 } ?? 0 }
-  /// Where it lies: at 0 in front of him, at 1 out of his way at his side. It moves only with a hand on it.
-  private var aside = Spring()
-  private static let asidePlace = Vec3(-0.53, 0.145, 1.27)
-  private var isAside: Bool { aside.position > 0.01 }
-  /// He is done with it, or he needs it again. Otherwise it stays where it is.
-  private var asideGoal: Float {
-    if mood == .stopped { return 1 }
-    // To strike it he needs it in front of him, and to look at it. To lift it he takes it from where it is.
-    return mood.isWork && !wantsStone || mood == .stumble || stoneGrip != nil ? 0 : wantsStone ? aside.position : aside.position.rounded()
-  }
   /// He has shown it in peace: the next work needs a fresh one.
   private var isShown = false
   /// For how long he has held it high, and how long is enough. When work calls him down, that does not count.
@@ -557,8 +565,6 @@ struct Rig {
     case turningBack
     /// He takes hold of it to lift it, or to bring it away.
     case takingUp, takingAway
-    /// He pushes it to its other place.
-    case pushing
     /// It is in his hand: on the way up and there, in front of him, behind him, and on the way to its place.
     case lifting, holding, hiding
     case settingDown
@@ -726,7 +732,7 @@ struct Rig {
     case .waiting: shrug(&target, dt)
     }
     // Whatever comes next, his knees give a little first: he has noticed.
-    if moodTime < 0.15 && mood != .nod { target.y -= 0.13 }
+    if moodTime < 0.15 && mood != .nod && mood != .stumble { target.y -= 0.13 }
     if !needsHammer { putHammerDown(&target, dt) }
     tendStone(&target, dt)
     if [.worry, .stopped, .stumble].contains(mood) {
@@ -753,6 +759,7 @@ struct Rig {
     nextSign -= time
     signStart -= time
     chipStart -= time
+    pushedAt -= time
     time = 0
     // Keeps the phase of the 4.2 s thinking loop, and stays past the opening of every mood.
     moodTime = fmod(moodTime, 4.2) + 8.4
@@ -1112,7 +1119,7 @@ struct Rig {
       if isOffering && stoneGrip == nil { target.y -= 0.14 }
       if isOffering && stoneGrip == nil { target.pitch += 0.09 }
       tall = isOffering && offerTime == 0 ? raised : raised * Float(isInHand ? 1 : 0)
-    } else if stoneGrip != nil || aside.velocity != 0 {
+    } else if stoneGrip != nil {
       tall = 0
     }
     if tall > 0 { target.frequency = 9 }
@@ -1202,7 +1209,7 @@ struct Rig {
     )
   }
   /// Where the stone lies between two blows, and how far a blow just moved it.
-  var stoneRest: Vec3 { mix(Rig.workPlace, Rig.asidePlace, t: aside.position) - Vec3(0, sink.position, 0) }
+  var stoneRest: Vec3 { Rig.workPlace - Vec3(0, sink.position, 0) }
   private var joltOffset: Vec3 { Vec3(-0.026, 0.016, 0) * impact }
 
   var isHammerFalling: Bool { if case .falling = hammer { true } else { false } }
@@ -1399,11 +1406,11 @@ struct Rig {
     }
   }
 
-  /// He was stopped, and it is not his turn: the tools lie aside, his hands are folded in front of him, and he has settled
-  /// on his legs. That can last for hours, so he breathes, and now and then a finger moves or his weight shifts.
+  /// He was stopped, and it is not his turn: he puts down what he has in his hands, settles on the three legs behind
+  /// them, and crosses his arms loosely in front of him. That can last for hours, so he breathes, and now and then a
+  /// hand eases its grip or his weight shifts. Never fast: a tapping finger would be impatient.
   private mutating func rest(_ target: inout Target) {
     target.y -= 0.24
-    target.pitch += 0.02
     target.frequency = 5
     if time > nextFidget {
       gesture = Int(variation.unit() * 3) % 3
@@ -1413,48 +1420,116 @@ struct Rig {
     let elapsed = time - fidgetStart
     if gesture == 2 {
       let shift = Rig.bump(elapsed / 3.2)
-      target.x += 0.06 * shift
-      target.roll -= 0.03 * shift
+      target.x += 0.07 * shift
+      target.roll -= 0.05 * shift
     }
-    // The hands on the ground carry their part.
-    if limbs[0].goal == .fold || limbs[1].goal == .fold { target.z += 0.10 }
-    guard !isPerched, aside.position > 0.5 else { return }
-    for (i, side) in [(0, Float(1)), (1, Float(-1))] {
-      if i == 1 {
-        guard case .none = errand, aside.position > 0.9 else { continue }
-      }
-      if i == 0 {
-        switch hammer {
-        case .onGround, .falling: break
-        case .held, .lettingGo: continue
-        }
-      }
-      limbs[i].reach = Reach(
-        goal: .fold, position: Vec3(0.17 * side, 0.27, 1.25), direction: Vec3(-0.45 * side, -1, 0.10), curl: 0.85,
-        travelCurl: 0.70)
-      if gesture == i { limbs[i].wiggle[1] = -0.30 * Rig.bump(elapsed / 1.1) }
+    // Until then his left hand stays on the stone.
+    if limbs[1].goal == .workStone && !isPerched && stoneGrip == nil { limbs[1].reach = holdStone(curl: Rig.holdCurl) }
+    // The right arm is the inner one, so it goes first, but not before a stone that the left hand puts down.
+    switch hammer {
+    case .onGround, .falling: break
+    case .held, .lettingGo: return
     }
+    guard !isPerched, stoneGrip == nil else { return }
+    limbs[0].reach = foldArm(0)
+    if gesture == 0 { limbs[0].wiggle[1] = -0.25 * Rig.bump(elapsed / 2.4) }
+    guard limbs[0].goal == .fold, limbs[0].tripProgress > Rig.innerLead, body.y.position > Rig.standHeight - 0.35 else { return }
+    // Three legs carry him, so he leans back.
+    target.z -= 0.13
+    target.pitch -= 0.10
+    limbs[1].reach = foldArm(1)
+    if gesture == 1 { limbs[1].wiggle[1] = -0.25 * Rig.bump(elapsed / 2.4) }
   }
+  /// How much of its way the inner arm is ahead of the outer one.
+  private static let innerLead: Float = 0.20
+  /// One of the crossed arms. They belong to the shell, and breathe with it.
+  private func foldArm(_ i: Int) -> Reach {
+    let fold = Rig.folds[i]
+    return Reach(
+      goal: .fold, position: shellPosition + bodyRotation * fold.place, direction: bodyRotation * fold.direction,
+      curl: Rig.fist, travelCurl: 0.85)
+  }
+  /// Where the hands of crossed arms are in the shell's own coordinates, and where the elbows point: the right forearm
+  /// lies close before the shell, and the left one higher up and before that, so that both are seen.
+  private static let folds: [(place: Vec3, direction: Vec3, elbow: Vec3)] = [
+    (Vec3(-0.20, -0.40, 0.74), Vec3(-0.90, -0.05, 0.10), Vec3(1, 0.10, 0.10)),
+    (Vec3(0.24, 0.06, 1.10), Vec3(0.80, 0.05, -0.30), Vec3(-1, 0.10, 0.50)),
+  ]
 
-  /// A step failed, but he goes on by himself: he flinches, comes up halfway, and with a hand on the stone he looks it
-  /// over until something else comes.
+  /// A step failed, but he goes on by himself. He starts back from the stone as if it had bitten him: his body rears up
+  /// and away from it, and both hands leave it. He stays there for a moment, then he bends down again, and with a hand
+  /// on the stone he looks it over until something else comes.
   private mutating func stumble(_ target: inout Target) {
-    // Not before a hand from high up is down.
-    let highest = max(limbs[0].wrist.y, limbs[1].wrist.y)
-    let flinch =
-      smoothstep(0, 0.10, moodTime) * (1 - smoothstep(0.55, 1.15, moodTime)) * (1 - smoothstep(0.9, 1.4, highest))
-    // With the stone in his hand he does not drop as far.
-    target.y -= mix(0.13, stoneGrip == nil ? 0.50 : 0.36, flinch)
+    if moodTime < 1.5 * Rig.stepLength {
+      // Not out of a crouch, with his feet drawn in: there he only gets up. And less with the stone in his hand, and
+      // hardly with it on his shell. While his stretched arm swings it to one of these places he ducks instead.
+      recoilSize = smoothstep(0.85, 1.10, body.y.position)
+      ducks = false
+      if isPerched {
+        recoilSize *= 0.12
+      } else if stoneGrip != nil {
+        if case .holding = errand, !isAboveShell, stonePosition.y < 1.2 { recoilSize *= 0.75 } else { (recoilSize, ducks) = (0, true) }
+      }
+      // One push at a time, however often the news comes and goes, or they would add up.
+      if recoilSize > 0 && time - pushedAt > Rig.recoilTime {
+        pushedAt = time
+        // A stone in his hand is heavy, and must not jerk.
+        let push = stoneGrip == nil ? recoilSize : 0.3 * recoilSize
+        body.y.velocity += 0.5 * push
+        body.z.velocity -= 1.3 * push
+        body.pitch.velocity -= 1.8 * push
+        body.roll.velocity -= 0.9 * push
+      }
+    }
+    let isBack = moodTime < Rig.recoilTime && recoilSize > 0
+    let back = recoilSize * (1 - smoothstep(Rig.recoilTime - 0.04, Rig.recoilTime + 0.50, moodTime))
+    let look = 1 - back
+    startleGoal = back
     // He bends over it only when it lies before him.
     let bent: Float = isPerched || stoneGrip != nil ? 0.3 : 1
-    target.pitch += mix(0.13 * bent, -0.08, flinch)
-    target.z += mix(0.08 * bent, -0.16, flinch)
-    target.frequency = mix(6, 9.5, flinch)
-    let look = 1 - flinch
+    target.x += 0.08 * back
+    target.y += mix(-0.13, 0.10, back)
+    target.z += mix(0.08 * bent, -0.22, back)
+    target.pitch += mix(0.13 * bent, -0.42, back)
+    target.roll -= 0.17 * back
     target.yaw += 0.13 * sin(moodTime * 0.9) * look
     target.roll += 0.06 * sin(moodTime * 0.63) * look
-    if !isPerched && stoneGrip == nil { limbs[1].reach = holdStone(curl: Rig.holdCurl) }
+    target.frequency = mix(6, 11, back)
+    if ducks {
+      // Not before a hand from high up is down.
+      let highest = max(limbs[0].wrist.y, limbs[1].wrist.y)
+      let duck = smoothstep(0, 0.10, moodTime) * (1 - smoothstep(0.55, 1.15, moodTime)) * (1 - smoothstep(0.9, 1.4, highest))
+      target.y -= 0.23 * duck
+      target.z -= 0.18 * duck
+      target.pitch -= 0.12 * duck
+      target.frequency = mix(6, 9.5, duck)
+    }
+    if isBack {
+      // What he has in his right hand he drops.
+      if case .held = hammer, distance(limbs[0].wrist, Rig.hammerGrip) > 0.30 { dropHammer() }
+      // The left one has to fetch the stone if that is on his shell. A hand that was busy too long stays where it is.
+      for i in isPerched || isAboveShell ? 0...0 : 0...1 where moodTime < 0.30 || limbs[i].goal == .recoil {
+        let recoil = Rig.recoils[i]
+        limbs[i].reach = Reach(
+          goal: .recoil, position: shellPosition + bodyRotation * recoil.place,
+          direction: bodyRotation * recoil.direction, curl: Rig.fist, travelCurl: 0.70)
+      }
+    }
+    if limbs[1].reach?.goal != .recoil && !isPerched && stoneGrip == nil { limbs[1].reach = holdStone(curl: Rig.holdCurl) }
   }
+  /// How long he stays back, and how far he starts back this time, from 0 to 1.
+  private static let recoilTime: Float = 0.62
+  private var recoilSize: Float = 0
+  private var pushedAt: Float = -9
+  private var ducks = false
+  /// How far a stone in his hand comes back with him.
+  private var startle = Spring()
+  private var startleGoal: Float = 0
+  /// Where his hands are then, in the shell's own coordinates, and where the elbows point. The left one was at the stone.
+  private static let recoils: [(place: Vec3, direction: Vec3, elbow: Vec3)] = [
+    (Vec3(0.62, -0.35, 0.85), Vec3(0.20, -0.30, 0.70), Vec3(1, 0.20, 0.10)),
+    (Vec3(-0.62, -0.08, 0.95), Vec3(-0.40, 0.70, 0.40), Vec3(-1, -0.50, 0.10)),
+  ]
 
   /// He tenses, crouches and shoots up in one real hop, both hands thrown high with the fingers wriggling. Then
   /// the hands come down heavily and he settles.
@@ -1554,11 +1629,11 @@ struct Rig {
     switch errand {
     case .none, .turningBack, .lettingGo:
       // For the next blow he needs a fresh one. To knock on it after a nod, one that he has shown will do.
-      return (!isShown || mood == .nod) && !isPerched && !isAside
-    case .takingUp, .takingAway, .pushing, .lifting, .holding, .hiding, .settingUp, .fetching: return false
+      return (!isShown || mood == .nod) && !isPerched
+    case .takingUp, .takingAway, .lifting, .holding, .hiding, .settingUp, .fetching: return false
     case .settingDown:
       guard case .travelling(let trip) = limbs[1].mode, limbs[1].goal == .workStone else { return false }
-      return !isShown && !isAside && trip.progress > 0.6
+      return !isShown && trip.progress > 0.6
     }
   }
 
@@ -1566,6 +1641,7 @@ struct Rig {
   /// mood wants of that hand: he never drops the stone.
   private mutating func tendStone(_ target: inout Target, _ dt: Float) {
     startErrand()
+    startle.pull(to: mood == .stumble ? startleGoal : 0, frequency: 14, damping: 1, dt: dt)
     let isHeld = stoneGrip != nil
     // The same turn of the stone comes back after a full circle: the shorter way, except in the swing of a jump.
     let turned = stoneRoll.position
@@ -1576,7 +1652,7 @@ struct Rig {
     case .none: break
     case .turningBack:
       reach = holdStone(curl: Rig.holdCurl)
-      if abs(holdTurn) < 0.008 { errand = .none }
+      if abs(holdTurn) < straight { errand = .none }
     case .takingUp:
       reach = holdStone(curl: Rig.holdCurl)
       if mood != .happy || cheer == .proud, isAboutToLift {
@@ -1596,14 +1672,6 @@ struct Rig {
       if isAboutToLift && (mood != .happy || cheer == .proud || isJumping) {
         grabStone()
         errand = isJumping ? .lifting : isPresenting ? .settingUp : isShown && mood.isWork ? .hiding : isReading ? .holding : .settingDown
-      }
-    case .pushing:
-      reach = holdStone(curl: Rig.holdCurl)
-      // A hand that is just turning the stone goes back to its place first.
-      if isGripping && (!isNewMood || aside.velocity != 0) { aside.pull(to: asideGoal, frequency: mood.isWork ? 10.5 : 8, damping: 1, dt: dt) }
-      if abs(aside.position - asideGoal) + 0.1 * abs(aside.velocity) < 0.006 {
-        aside = Spring(position: asideGoal)
-        errand = mood.isWork || mood == .stumble ? .none : .lettingGo(0)
       }
     case .takingAway:
       reach = holdStone(curl: Rig.holdCurl)
@@ -1710,13 +1778,6 @@ struct Rig {
       reach = holdStone(curl: 0.15)
       errand = elapsed < (mood == .waiting || isPerched ? 0.06 : 0.14) ? .lettingGo(elapsed + dt) : .none
     }
-    if stoneGrip != nil && !seatsOnShell && stonePosition.y < 1.25 {
-      // Not higher up: there it would leave the picture at the side.
-      aside.pull(to: asideGoal, frequency: 12, damping: 1, dt: dt)
-      if abs(aside.position - asideGoal) + abs(aside.velocity) < 0.002 { aside = Spring(position: asideGoal) }
-    } else if stoneGrip != nil {
-      aside.velocity = 0
-    }
     if let reach {
       limbs[1].reach = reach
       limbs[1].wiggle = Rig.showFingers * gripShift
@@ -1759,11 +1820,15 @@ struct Rig {
       homeward = Spring(position: holdTurn, velocity: (holdTurn - homeward.position) / dt)
     } else if stage >= Rig.firstFrontStage {
       // Its front comes back before anything else.
-      homeward.pull(to: 0, frequency: 13, damping: 1, dt: dt)
+      homeward.pull(to: 0, frequency: mood == .stumble ? 18 : 13, damping: 1, dt: dt)
       holdTurn = abs(homeward.position) + abs(homeward.velocity) < 0.002 ? 0 : homeward.position
       (workTurn, workTurnBase) = (holdTurn, 0)
     }
   }
+
+  /// How far from straight a turned stone may be when his hand leaves it. When he starts back that has to be soon, and
+  /// the last bit of the turn, less than two degrees, is over before the hand is away.
+  private var straight: Float { mood == .stumble ? 0.03 : 0.008 }
 
   /// What the mood wants of the stone now.
   private mutating func startErrand() {
@@ -1777,8 +1842,6 @@ struct Rig {
       let isNearGround = mood == .waiting && stonePosition.y < 1.3
       if stoneGrip == nil || isPresenting || leavesItUp && !isNearGround { break }
       errand = mood == .happy || isReading ? .holding : isShown && mood.isWork ? .hiding : .settingDown
-    case .none where aside.position != asideGoal: errand = .pushing
-    case .pushing where aside.position == asideGoal && abs(aside.velocity) < 0.06: errand = .none
     case .none, .turningBack:
       if mood.isWork && isShown {
         errand = .takingAway
@@ -1786,11 +1849,11 @@ struct Rig {
         errand = .takingUp
       } else if mood.isWork {
         errand = .none
-      } else if case .none = errand, abs(holdTurn) > 0.008, limbs[1].goal == .workStone {
+      } else if case .none = errand, abs(holdTurn) > straight, limbs[1].goal == .workStone {
         errand = .turningBack
       }
     case .takingUp:
-      if !wantsStone { errand = !mood.isWork && abs(holdTurn) > 0.008 ? .turningBack : .none }
+      if !wantsStone { errand = !mood.isWork && abs(holdTurn) > straight ? .turningBack : .none }
     case .takingAway:
       if !mood.isWork { errand = .none }
     case .lifting:
@@ -1820,7 +1883,7 @@ struct Rig {
       // From behind him it first comes out past his side: straight up it would go through his shell.
       let isInFront = limbs[1].wrist.z > 0.6
       if isLiftGrip && wantsStone && stoneSeat == 0 && isInFront { errand = isPresenting ? .settingUp : .holding }
-    case .lettingGo, .pushing: break
+    case .lettingGo: break
     }
   }
 
@@ -1921,6 +1984,7 @@ struct Rig {
     Reach(
       goal: .close,
       position: Rig.closePlace + Vec3(0, 0.012 * breath + footLift, 0) + 0.6 * joltOffset
+        + Vec3(0, 0.10, -0.24) * startle.position
         + Rig.showWrist(roll: Rig.heldRoll, lean: stoneLean.position, yaw: stoneYaw.position),
       direction: Vec3(1, 0, 0), curl: Rig.holdCurl, travelCurl: Rig.holdCurl)
   }
@@ -1955,7 +2019,7 @@ struct Rig {
     if isGoingUp { isAbove = limbs[1].goal == .perch }
     if isGoingUp != seatsOnShell || isGoingUp && shellLean.position < 0.95 { isAbove = false }
     if isAbove {
-      isBack = (isGoingUp || abs(aside.position - asideGoal) < 0.03) && distance(place, rest.position) < (isGoingUp ? 0.05 : 0.04) && abs(remainder(stoneRoll.position, 2 * .pi)) < 0.08
+      isBack = distance(place, rest.position) < (isGoingUp ? 0.05 : 0.04) && abs(remainder(stoneRoll.position, 2 * .pi)) < 0.08
         && abs(stoneLean.position) + abs(stoneYaw.position) < 0.08 && hiding.position < 0.05
     }
     stoneSeat = clamp(stoneSeat + (isBack ? dt : -dt) / 0.15, 0, 1)
@@ -1965,7 +2029,6 @@ struct Rig {
     stoneRotation = float3x3(simd_slerp(simd_quatf(turned), simd_quatf(rest.rotation), seat))
     if stoneSeat >= 1 {
       stoneGrip = nil
-      if !seatsOnShell && abs(aside.position - asideGoal) < 0.03 { aside = Spring(position: asideGoal) }
       stoneRoll = Spring()
       isPerched = seatsOnShell
       // It stays where it is, also when it was not quite there yet.
@@ -2149,7 +2212,7 @@ struct Rig {
       home.y += footLift
       let reach = limbs[i].reach
       let place = reach?.position ?? home
-      let last = limbs[i].wrist
+      var last = limbs[i].wrist
       var direction = reach?.direction ?? Vec3(home.x * 0.12, -1, home.z * 0.12)
       var curl = reach?.curl ?? 1
       var turnFrequency: Float = 10
@@ -2171,7 +2234,7 @@ struct Rig {
           break
         }
         // The body leads. The two hands do not leave together, unless he is in the air anyway.
-        let lead: Float = isInAir ? 0 : reach == nil ? 0.12 : i == 1 ? (mood == .stopped ? 0.12 : 0.24) : 0.17
+        let lead: Float = isInAir || reach?.goal == .recoil ? 0 : reach == nil ? 0.12 : i == 1 ? (mood == .stopped ? 0.12 : 0.24) : 0.17
         if waited < lead {
           limbs[i].mode = .unloading(waited + dt)
         } else {
@@ -2179,7 +2242,7 @@ struct Rig {
         }
       case .travelling, .holding:
         // Two moods can want the same thing at different places. With the stone he just goes on.
-        let hasStone = i == 1 && (stoneGrip != nil || aside.velocity != 0)
+        let hasStone = i == 1 && stoneGrip != nil
         let isElsewhere = isNewMood && !hasStone && distance(place, limbs[i].place) > 0.002
         if isElsewhere || limbs[i].goal != reach?.goal ?? .ground { startTrip(i, to: place) }
       }
@@ -2196,11 +2259,15 @@ struct Rig {
         if limbs[i].goal == .strike { turnFrequency = 34 }
         if limbs[i].goal == .workStone { turnFrequency = 50 }
       case .travelling(var trip):
+        // It may begin where a stretched arm really ended. That is no way that the hand has made.
+        if trip.elapsed == 0 { last = trip.from }
         trip.elapsed += dt
         limbs[i].wrist = trip.position(toward: place)
         limbs[i].wrist.y = max(limbs[i].wrist.y, Rig.lowestWrist)
-        turnFrequency = max(5.5 / trip.duration, limbs[i].goal == .strike ? 13 : 0)
+        turnFrequency = max(trip.turn / trip.duration, limbs[i].goal == .strike ? 13 : 0)
         if trip.progress < 0.86 { curl = reach?.travelCurl ?? 0.70 }
+        // Between the stones there is no room to turn it.
+        if limbs[i].goal == .fold && trip.from.y < 0.5 && trip.progress < 0.45 { direction = limbs[i].direction }
         limbs[i].mode = .travelling(trip)
         guard trip.isOver else { break }
         limbs[i].mode = reach == nil ? .planted : .holding
@@ -2230,7 +2297,11 @@ struct Rig {
   private mutating func startTrip(_ i: Int, to place: Vec3) {
     let limb = limbs[i]
     let goal = limb.reach?.goal ?? .ground
-    let (from, velocity) = (limb.wrist, limb.velocity)
+    var (from, velocity) = (limb.wrist, limb.velocity)
+    if goal == .recoil && distance(limb.end, from) > 1e-3 {
+      // The arm was stretched, and his body has already pulled the hand along.
+      (from, velocity) = (limb.end, limb.endVelocity)
+    }
     let way = distance(from, place)
     let isLow = from.y < 0.5
     let isFalling = goal == .ground && from.y - place.y > 0.4
@@ -2268,8 +2339,20 @@ struct Rig {
     case .strike:
       trip.duration = 0.38
     case .fold:
-      trip.duration = clamp(0.30 + 0.26 * way, 0.34, 0.60)
-      if isLow { trip.sideways = 0.15...1 }
+      // Up first, clear of the stones, and only then in front of him.
+      trip.duration = clamp(0.50 + 0.30 * way, 0.60, 0.92)
+      trip.lift = 0
+      if isLow {
+        trip.sideways = 0.40...1
+        trip.lift = i == 0 ? 0.16 : 0
+        // He may be on the way to the stone.
+        trip.carryTime = simd_min(trip.carryTime, Vec3(repeating: 0.12))
+      }
+    case .recoil:
+      trip.duration = clamp(0.21 + 0.21 * way, 0.27, 0.48) + (limb.goal == .fold ? 0.08 : 0)
+      trip.lift = 0
+      trip.isSudden = true
+      trip.carryTime = simd_min(trip.carryTime, Vec3(repeating: 0.16))
     case .carry:
       trip.duration = max(0.55, 0.45 * way)
       trip.lift = 0.07
@@ -2326,11 +2409,30 @@ struct Rig {
       trip.duration = max(trip.duration, mood == .stopped ? 0.98 : 1.05)
     }
     trip.bow = bow(of: i, for: goal, from: from)
-    if limb.isRaised && ![.sky, .raised, .perch, .behind].contains(goal) && from.y > 1 {
+    // A short way back or forth between these two needs no way around.
+    if limb.goal == .recoil || goal == .recoil { trip.bow *= smoothstep(0, 0.6, way) }
+    if limb.isRaised && ![.sky, .raised, .perch, .behind, .fold, .recoil].contains(goal) && from.y > 1 {
       // In front of him, close to his body, and only then down: see `.sky`.
       trip.sideways = 0...0.48
       trip.bow = Vec3(i == 0 ? -0.22 : 0.08, 0, clamp(1.40 - from.z, 0, 0.48))
       trip.duration = max(trip.duration, 0.92)
+    }
+    if limb.goal == .fold && goal != .fold {
+      // Out of his crossed arms the outer one goes first, and both go forward and aside before they go down.
+      switch (i, goal) {
+      case (0, .raised): trip.bow = Vec3(0.12, -0.30, 0)
+      case (0, .shell): trip.bow = Vec3(0.12, 0, 0.22)
+      case (0, _): trip.bow = Vec3(0.12, 0, 0.14)
+      case (_, .raised): trip.bow = Vec3(0, 0.25, 0.45)
+      default: trip.bow = Vec3(0, 0, 0.30)
+      }
+      if ![.raised, .sky, .recoil, .shell, .perch].contains(goal) {
+        trip.sideways = 0...0.70
+        trip.turn = 7.5
+        // He may have begun only now, and be over the stone.
+        trip.lift = max(trip.lift, 0.80 - from.y)
+      }
+      if i == 0 && distance(limbs[1].wrist, foldArm(1).position) < 0.45 { trip.delay = goal == .raised ? 0 : 0.20 }
     }
     limbs[i].goal = goal
     limbs[i].mode = .travelling(trip)
@@ -2354,7 +2456,10 @@ struct Rig {
       let isBehind = smoothstep(0.6, -0.2, from.z)
       return Vec3(min(0, -0.90 - 0.5 * from.x) * isBehind, -0.20 * smoothstep(0.4, 0.8, from.y), 0)
     case (_, .sky): return Vec3(i == 0 ? -0.08 : 0.10, 0, 0.42) * smoothstep(1.5, 0.6, from.y)
+    // From where he started back to, the elbow is still up beside the shell.
+    case (_, .raised) where limbs[i].goal == .recoil: return Vec3(i == 0 ? 0.20 : -0.20, 0, 0.45)
     case (0, .raised): return Vec3(0.05, 0, 0.25)
+    case (0, .recoil): return Vec3(0.15, 0, 0.40) * smoothstep(0.9, 1.3, from.y)
     case (1, .perch): return Vec3(-0.05, 0, clamp(1.5 - from.z, 0, 0.60)) * smoothstep(1.4, 0.6, from.y)
     case (1, .close): return Vec3(-0.10, 0, 0.24) * smoothstep(1.1, 1.9, from.y)
     case (1, .workStone) where stoneGrip != nil: return Vec3(-0.10, 0, 0.52) * height
@@ -2382,6 +2487,7 @@ struct Rig {
   private mutating func orientLimbs(dt: Float) {
     for i in limbs.indices {
       let joints = joints(of: i)
+      (limbs[i].end, limbs[i].endVelocity) = (joints.wrist, (joints.wrist - limbs[i].end) / dt)
       let direction = limbs[i].direction
       // The knee goes up and out, like a spider's; with the hand above the hip it goes down instead. Halfway
       // the limb points outward itself, and the knee swings around on the side away from the other hand.
@@ -2425,6 +2531,8 @@ struct Rig {
       if limbs[i].goal == .perch || i == 1 && isComingDown && stoneGrip == nil && isAboveShell {
         pole = mix(pole, Vec3(-1, 0.15, 0.40), t: smoothstep(0.5, 1.1, joints.wrist.y))
       }
+      if limbs[i].goal == .fold { pole = bodyRotation * Rig.folds[i].elbow }
+      if limbs[i].goal == .recoil { pole = bodyRotation * Rig.recoils[i].elbow }
       limbs[i].bend.turn(toward: normalize(pole), around: joints.aim, maxSpeed: Rig.kneeSpeed, dt)
 
       let shin = normalize(joints.wrist - knee(joints, bend: limbs[i].bend.side))
@@ -2590,6 +2698,7 @@ struct Rig {
     }
   }
 
+  private var shellPosition: Vec3 { Vec3(body.x.position, body.y.position, body.z.position) }
   private var bodyRotation: float3x3 {
     Rig.rotation(yaw: body.yaw.position, pitch: body.pitch.position, roll: body.roll.position)
   }

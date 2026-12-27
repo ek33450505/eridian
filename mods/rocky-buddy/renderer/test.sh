@@ -852,6 +852,39 @@ func gap(_ part: Part, _ point: Vec3) -> Float {
   return ((round * round + p.y * p.y * p.y * p.y).squareRoot().squareRoot() - 1) * min(half.x, half.z)
 }
 
+/// How deep a point is inside a stone without deep notches, which is every stage before the star; negative outside.
+let hulls: [(direction: [Vec3], reach: [Float])] = outlines.map { points in
+  let directions = (0..<150).map { i -> Vec3 in
+    let (y, angle) = (1 - (Float(i) + 0.5) / 75, Float(i) * 2.39996)
+    return Vec3(cos(angle) * (1 - y * y).squareRoot(), y, sin(angle) * (1 - y * y).squareRoot())
+  }
+  return (directions, directions.map { direction in points.map { dot($0, direction) }.max()! })
+}
+func depth(of point: Vec3, inStage stage: Int) -> Float {
+  let (directions, reach) = hulls[stage]
+  var depth = Float.infinity
+  for i in directions.indices {
+    depth = min(depth, reach[i] - dot(point, directions[i]))
+    if depth < 0 { break }
+  }
+  return depth
+}
+
+/// The outermost points of the stones his arms are made of.
+let limbPoints: [Int: [Vec3]] = {
+  var found: [Int: [Vec3]] = [:]
+  for part in Rig().parts()[1..<19] where found[part.mesh] == nil {
+    let points = allPoints(of: part.mesh)
+    found[part.mesh] = (0..<60).map { i in
+      let (y, angle) = (1 - (Float(i) + 0.5) / 30, Float(i) * 2.39996)
+      let direction = Vec3(cos(angle) * (1 - y * y).squareRoot(), y, sin(angle) * (1 - y * y).squareRoot())
+      let half = stoneHalfSizes[part.mesh]
+      return points.max { dot($0 / half, direction) < dot($1 / half, direction) }!
+    }
+  }
+  return found
+}()
+
 func degrees(_ a: float3x3, _ b: float3x3) -> Float {
   let turn = simd_quatf(a.transpose * b)
   return 2 * atan2(length(turn.imag), abs(turn.real)) * 180 / .pi
@@ -869,6 +902,10 @@ struct Watch {
   var (blows, swaps) = (0, 0)
   /// When it last left the ground, and since when he shows this kind of work.
   var (upSince, kindSince): (Float, Float) = (-9, 0)
+  /// When he last started back.
+  var startedBack: Float = -9
+  /// Since when his arms are crossed or on their way there, and when he last uncrossed them.
+  var (stoppedAt, uncrossedAt): (Float, Float) = (-9, -9)
   /// Every kind of work he showed, and how long.
   var kinds: [(kind: Mood, time: Float)] = []
   /// When the hammer last came down fast.
@@ -912,6 +949,9 @@ struct Watch {
 
   mutating func show(_ mood: Mood, _ seconds: Float) {
     if !(mood.isWork && rig.mood.isWork) { kindSince = time }
+    if mood == .stumble && rig.mood != .stumble { startedBack = time }
+    if mood == .stopped && rig.mood != .stopped { stoppedAt = time }
+    if mood != .stopped && rig.mood == .stopped && time - stoppedAt > 3.5 { uncrossedAt = time }
     rig.setMood(mood)
     for _ in 0..<Int((seconds * Rig.stepsPerSecond).rounded()) { step() }
   }
@@ -939,7 +979,9 @@ struct Watch {
     if stage < oldStage { moves.stone = lastMoves.stone }  // that is another stone
     if rig.impact < 0.001 {
       note(rig.mood == .happy ? "cheer-jerk" : "stone-jerk", distance(moves.stone, lastMoves.stone))
-      note(rig.mood == .happy ? "cheer-jerk" : "hand-jerk", distance(moves.hand, lastMoves.hand))
+      // When he starts back his hand leaves the stone at once.
+      let isStarting = time - startedBack < 0.9
+      note(rig.mood == .happy ? "cheer-jerk" : isStarting ? "start-jerk" : "hand-jerk", distance(moves.hand, lastMoves.hand))
     }
     lastMoves = moves
     let hammer = parts[Rig.hammerPart]
@@ -1019,6 +1061,7 @@ struct Watch {
     } else {
       grip = nil
     }
+    lookAtHands(parts, stone: points)
     let shell = ShellSpace(position: parts[0].position, rotation: parts[0].rotation)
     let sunk = points.map { shell.depth(of: $0) }.max()!
     if rig.isHammerFalling {
@@ -1031,6 +1074,44 @@ struct Watch {
     for part in parts[1..<Rig.hammerPart] where part.limb > 1 && distance(part.position, stone.position) < 1 {
       note("in-limb", -points.map { gap(part, $0) }.min()!)
     }
+  }
+
+  /// How deep his forearms and hands are in what they may only touch: the work stone, also while it lies on the ground
+  /// and nobody holds it, the hammer, and each other. A hand that lies on a stone presses into it a little.
+  private mutating func lookAtHands(_ parts: [Part], stone points: [Vec3]) {
+    let name = rig.mood == .stopped || rig.mood == .stumble ? "\(rig.mood)-" : ""
+    let hammer = parts[Rig.hammerPart]
+    let stone = parts[Rig.workStonePart]
+    let stage = Self.stage(stone)
+    let knocker = hammerPoints.map { hammer.position + hammer.rotation * $0 }
+    for arm in 0..<2 {
+      for part in parts[(2 + 9 * arm)..<(10 + 9 * arm)] {
+        if distance(part.position, parts[Rig.workStonePart].position) < 1 {
+          note(name + (rig.isCarrying ? "hand-in-held-stone" : "hand-in-stone"), -points.map { gap(part, $0) }.min()!)
+        }
+        if !rig.isCarrying && !rig.isPerched && stage < 3 && distance(part.position, stone.position) < 0.8 {
+          let back = stone.rotation.transpose
+          for point in limbPoints[part.mesh]! {
+            note(name + "hand-inside", depth(of: back * (part.position + part.rotation * point - stone.position), inStage: stage))
+          }
+        }
+        if distance(part.position, hammer.position) < 1 { note(name + (arm == 0 ? "hand-in-hammer" : "left-in-hammer"), -knocker.map { gap(part, $0) }.min()!) }
+      }
+    }
+    for left in parts[11..<19] {
+      for right in parts[2..<10] where distance(left.position, right.position) < 1 {
+        let inRight = limbPoints[left.mesh]!.map { gap(right, left.position + left.rotation * $0) }.min()!
+        let inLeft = limbPoints[right.mesh]!.map { gap(left, right.position + right.rotation * $0) }.min()!
+        note(name + "arm-in-arm", -min(inRight, inLeft))
+        // The outer arm goes first.
+        if rig.mood != .stopped && time - uncrossedAt < 1 { note("uncrossing", -min(inRight, inLeft)) }
+      }
+    }
+  }
+
+  /// How far a hand's fingertips are from its knuckle, compared to stretched fingers: small in a closed hand.
+  func reach(ofHand arm: Int) -> Float {
+    (0..<3).map { distance(last[3 + 9 * arm].position, last[5 + 9 * arm + 2 * $0].position) }.max()!
   }
 
   /// Whether he does what this mood is about, some seconds after it came.
@@ -1052,9 +1133,11 @@ struct Watch {
     case .worry:
       return isStill && isHammerDown ? nil : "the stones are not in their places"
     case .stopped:
-      let areFolded = abs(left.x - right.x) < 0.5 && left.y < 0.45 && right.y < 0.45 && min(left.z, right.z) > 1.1
-      return isDown && isHammerDown && stone.x < left.x - 0.25 && hammer.x > right.x + 0.25 && areFolded
-        ? nil : "his hands are not folded between the stones"
+      // His forearms cross before the shell: each hand is on the other's side, the left one in front of the right one, and
+      // both are far off the ground. The stones lie where he left them.
+      let areCrossed = left.x - right.x > 0.30 && min(left.y, right.y) > 0.65 && max(left.y, right.y) < 1.6 && left.z > right.z + 0.10
+      let areClosed = max(reach(ofHand: 0), reach(ofHand: 1)) < 0.24
+      return isDown && isHammerDown && areCrossed && areClosed ? nil : "he does not wait with his arms crossed"
     case .stumble:
       let isOnStone = isDown && distance(left, stone) < 0.55 || isClose
       return isOnStone && isHammerDown && last[0].position.y > 1.05 ? nil : "he does not look at the stone"
@@ -1800,19 +1883,25 @@ for stage in 0..<6 {
   expect("good news at stage \(stage) takes \(rests.last!) s", rests.last! < (stage < 3 ? 3.55 : 5.8))
 }
 
-// He was stopped: from everywhere he is soon folded between his two stones, and stays so for hours: he only breathes.
-let stops = all(plans.count) { n -> (Float, String) in
+// He was stopped: from everywhere he soon has his arms crossed, and stays so for hours: he only breathes.
+let stops = all(plans.count) { n -> (Float, String, Watch?) in
   let (work, first, wait, next, seed) = plans[n]
-  guard next == .thinking || next == .read && first == .thinking else { return (0, "") }
+  guard next == .thinking || next == .read && first == .thinking else { return (0, "", nil) }
   var watch = Watch(seed: seed)
   watch.show(.idle, 2 + Float(n % 7) * 0.13)
   if work > 0 { watch.show(.edit, work) }
   watch.show(first == .stopped ? .nod : first, wait)
   let begin = watch.time
   while watch.time < begin + 6 && watch.isAtIt(.stopped) != nil { watch.show(.stopped, 1 / 30) }
-  return (watch.time - begin, "stopped after \(work) s of work and \(wait) s of \(first)")
+  let time = watch.time - begin
+  watch.show(.stopped, 1)
+  return (time, "stopped after \(work) s of work and \(wait) s of \(first)", watch)
 }
-for (time, text) in stops { note("late-folded", time, text) }
+for (time, text, watch) in stops {
+  note("late-folded", time, text)
+  if let watch { collect(watch, text) }
+}
+if isVerbose { for name in ["stopped-hand-in-stone", "stopped-hand-inside"] { print("PASSES", name, stops.compactMap { $0.2?.worst[name]?.value }.sorted().reversed().prefix(400).enumerated().filter { $0.offset % 20 == 0 }.map(\.element)) } }
 if isVerbose { print("folded after", stops.map(\.0).filter { $0 > 0 }.sorted().suffix(5)) }
 for (stage, start) in stages.enumerated() {
   var watch = start
@@ -1829,35 +1918,128 @@ for (stage, start) in stages.enumerated() {
     if watch.isAtIt(.stopped) != nil || distance(watch.hammer, hammer) > 0.001 || distance(watch.stone, stone) > 0.001 { lost += 1 }
   }
   expect("stopped at stage \(stage): he strikes or leaves his place \(lost) times", lost == 0 && watch.hits.count == hits)
+  if isVerbose { print("stopped", stage, watch.left, watch.right, "reach", watch.reach(ofHand: 0), watch.reach(ofHand: 1), "frozen", longest) }
   expect("stopped at stage \(stage): he is frozen for \(longest) s", longest < 1.5)
   collect(watch, "stopped for long at stage \(stage)")
 }
 
-// A step failed, but he goes on: he flinches, is up again soon, and his hand lies on the stone.
+// A step failed, but he goes on: he starts back from the stone with his whole body and both hands, stays there for a
+// moment, is over it again soon, and his hand lies on it. Not out of a crouch, where he only gets up, and only a little
+// when he has the stone in his hand or on his shell.
 for (name, start) in begins {
   for first in moods where first != .stumble {
     for wait in [Float(0.7), 1.9, 4.3] {
       var watch = start
       watch.show(first, wait)
       let (begin, wasUp) = (watch.time, watch.rig.isPerched || watch.rig.isCarrying)
-      let from = watch.last[0].position.y
+      let from = watch.last[0]
+      func lean(_ part: Part) -> Float { atan2(part.rotation.columns.1.z, part.rotation.columns.1.y) * 180 / .pi }
       var (lowest, up, on): (Float, Float, Float) = (9, 9, 9)
+      var (back, tilt, hands, stays): (Float, Float, Float, Float) = (0, 0, 0, 0)
+      var holds = wasUp
+      // Just now he puts his hammer down, and that hand can only follow when it stands.
+      let isBusy = first.isWork && distance(watch.right, watch.hammer) < 0.44 && watch.hammer.y < Watch.hammerRest.y + 0.05
       while watch.time < begin + 5 {
         watch.show(.stumble, 1 / 60)
-        let (chest, now) = (watch.last[0].position.y, watch.time - begin)
-        if now < 1.5 { lowest = min(lowest, chest) }
+        let (shell, now) = (watch.last[0], watch.time - begin)
+        let chest = shell.position.y
+        // Or he takes it away only now.
+        if now < 0.45 && watch.rig.isCarrying { holds = true }
+        if now < 0.45 {
+          back = max(back, from.position.z - shell.position.z)
+          tilt = max(tilt, lean(from) - lean(shell))
+          hands = max(hands, min(watch.left.y, watch.right.y))
+        }
+        // Compared to where he looks the stone over from.
+        if now < 0.8 { lowest = min(lowest, chest) }
+        if now < 1.5 && min(watch.left.y, watch.right.y) > 0.75 && !wasUp { stays += 1 / 60 }
         if chest < 1.05 { up = 9 } else if up == 9 { up = now }
         if watch.isAtIt(.stumble) != nil { on = 9 } else if on == 9 { on = now }
       }
       let what = "\(name), stumble after \(wait) s of \(first)"
-      if isVerbose { print(what, "from", from, "lowest", lowest, "up", up, "hand on it", on) }
-      expect("\(what): he flinches from \(from) to \(lowest)", lowest < from - 0.08 || wasUp || from < 1.1)
+      if isVerbose { print("START", what, "from", from.position.y, "lowest", lowest, "back", back, "tilt", tilt, "hands", hands, "stays", stays, "up", up, "hand on it", on) }
+      expect("\(what): he crouches down to \(lowest)", wasUp || lowest > min(from.position.y, 1.05) - 0.02)
+      // Tired out in a crouch he only gets up. With his arms crossed he leans back already, and with both hands out at
+      // his sides they are off the stone already.
+      let least: (back: Float, tilt: Float, hands: Float, stays: Float)? =
+        holds || first == .worry ? nil : first == .stopped ? (0.03, 9, 0.80, 0.50) : first == .waiting ? (0.07, 15, 1.1, 0.9) : (0.22, 18, 1.0, 0.55)
+      if let least {
+        expect("\(what): he starts back only \(back) and tilts \(tilt) degrees", back > least.back && tilt > least.tilt)
+        expect("\(what): his hands get up to \(hands) and stay up for \(stays) s", isBusy || hands > least.hands && stays > least.stays && stays < 1.2)
+      }
+      // He pulls a stone that he is reading back with him.
+      if first == .read && watch.stage == 0 && wait > 1 { expect("\(what): he reads on, back \(back), tilt \(tilt)", back > 0.15 && tilt > 18) }
       note("late-up", up, what)
       if !wasUp { note("late-hand-on-stone", on, what) }
       collect(watch, what)
     }
   }
 }
+// The news is gone again at any step, while his hand has only just left the stone: his arm does not fly through his shell.
+let cuts = (3...5).flatMap { stage in (0...10).flatMap { work in (1...60).map { (stage: stage, work: 5 + 0.2 * Float(work), steps: $0) } } }
+let flings = all(cuts.count) { n -> (depth: Float, speed: Float) in
+  let cut = cuts[n]
+  var watch = stages[cut.stage]
+  watch.show(.idle, 2)
+  watch.show(.edit, cut.work)
+  watch.show(.stumble, Float(cut.steps) / 120)
+  var (depth, speed): (Float, Float) = (-9, 0)
+  for _ in 0..<90 {
+    let before = watch.left
+    watch.show(.thinking, 1 / 120)
+    speed = max(speed, distance(before, watch.left) * 120)
+    let shell = ShellSpace(position: watch.last[0].position, rotation: watch.last[0].rotation)
+    for part in watch.last[11..<19] {
+      for point in limbPoints[part.mesh]! { depth = max(depth, shell.depth(of: part.position + part.rotation * point)) }
+    }
+  }
+  return (depth, speed)
+}
+for (cut, fling) in zip(cuts, flings) {
+  let what = "stage \(cut.stage), \(cut.work) s of edit, \(cut.steps) steps of stumble, then thinking"
+  note("cut-in-shell", fling.depth, what)
+  note("cut-speed", fling.speed, what)
+}
+// He uncrosses his arms for whatever comes, and they do not go through each other.
+for (stage, start) in stages.enumerated() {
+  for wait in [Float(4), 5.7] {
+    for next in moods where next != .stopped {
+      var watch = start
+      watch.show(.stopped, wait)
+      watch.show(next, 1)
+      collect(watch, "stage \(stage), \(next) after \(wait) s of stopped")
+    }
+  }
+}
+// Bad news that flickers does not push him over.
+for other in moods where other != .stumble {
+  for steps in [1, 2, 4, 9, 20] {
+    var watch = stages[0]
+    var tilt: Float = 0
+    for i in 0..<(600 / steps) {
+      watch.show(i % 2 == 0 ? .stumble : other, Float(steps) / 120)
+      tilt = max(tilt, acos(min(1, watch.last[0].rotation.columns.1.y)) * 180 / .pi)
+    }
+    note("flicker-tilt", tilt, "stumble and \(other), \(steps) steps each")
+  }
+}
+// His clock starts again after an hour. Bad news shortly before that does not weaken what comes after it.
+func start(_ rig: inout Rig) -> Float {
+  let from = rig.parts()[0].position.z
+  rig.setMood(.stumble)
+  rig.advance(steps: 12)
+  return from - rig.parts()[0].position.z
+}
+var hourly = Rig()
+var recoils: [Float] = []
+for minutes in [1, 58, 2, 1] {
+  hourly.setMood(.idle)
+  hourly.advance(steps: minutes * 60 * 120)
+  recoils.append(start(&hourly))
+}
+if isVerbose { print("starts back in 0.1 s, around the hour", recoils) }
+expect("around the hour he starts back \(recoils)", recoils.allSatisfy { $0 > 0.165 })
+
 var hops: [Float] = []
 for (stage, start) in stages.enumerated() {
   hops.append(cheers(start, "good news at stage \(stage)"))
@@ -2426,9 +2608,18 @@ let limits: [String: Float] = [
   // in work with the hand still on it (0.0675): both are far below a pixel more than before.
   "stone-jerk": 0.01, "hand-jerk": 0.0115, "cheer-jerk": 0.025, "landing": 0.010, "stones": 0, "wrong-stage": 0, "hit": 0.032, "jump": 0.07, "spin": 5.5, "snap": 2, "front": 2.5, "front-on-shell": 20,
   // The rough stone is round below and lies a little in the ground.
-  "rough-sunk": 0.065, "sunk": 0.022, "slip": 0.03, "regrip": 0.1, "pierced": 0.07, "held-pierced": 0.07, "loose": 0.01,
+  "rough-sunk": 0.065, "sunk": 0.022, "slip": 0.03, "regrip": 0.101, "pierced": 0.07, "held-pierced": 0.07, "loose": 0.01,
   // A stone that he lifts off his shell or puts there turns a little in his hand.
-  "in-shell": 0.075, "rough-in-shell": 0.13, "on-shell": 0.03, "rough-on-shell": 0.11, "in-limb": 0.07, "slides": 0.001, "gap": 0, "late-asking": 2.0, "late-drop": 1.25, "late-release": 0.65, "hidden": 0.4, "late-kind": 6, "hammer-sunk": 0.055, "stone-aside": 0.98, "late-gone": 1.65, "late-hit": 0.02, "late-rise": 0.21, "elbow-flip": 0.80, "empty-hand-up": 1.05, "late-folded": 3, "late-up": 1.5, "late-hand-on-stone": 1.6, "stone-unseen": 3, "hand-unseen": 3, "late-rest": 4, "late-rest-rough": 5, "late-rest-star": 5.7, "frozen": 0.5, "frozen-empty": 2.0, "frozen-shown": 2.0, "elbow-step": 0.33, "early-blow": 0.03, "early-tap": 0.03, "slow-end": 1.0, "burst-in-shell": 0.16, "burst-rough-in-shell": 0.145, "burst-held-pierced": 0.07, "blip-in-shell": 0.055, "blip-hand-in-shell": 0.10, "hammer-in-shell": 0.02, "hammer-jump": 0.12, "hammer-start": 0.01, "hammer-spin": 13, "hidden-forearm": 0.5, "long-hidden": 0.13,
+  "in-shell": 0.075, "rough-in-shell": 0.13, "on-shell": 0.03, "rough-on-shell": 0.11, "in-limb": 0.07, "slides": 0.001, "gap": 0, "late-asking": 2.0, "late-drop": 1.25, "late-release": 0.65, "hidden": 0.4, "late-kind": 6, "hammer-sunk": 0.055, "stone-aside": 0.98, "late-gone": 1.65, "late-hit": 0.02, "late-rise": 0.21, "elbow-flip": 0.80, "empty-hand-up": 1.05, "late-folded": 3.2, "late-up": 1.5, "late-hand-on-stone": 1.6, "stone-unseen": 3, "hand-unseen": 3, "late-rest": 4, "late-rest-rough": 5, "late-rest-star": 5.7, "frozen": 0.5, "frozen-empty": 2.0, "frozen-shown": 2.0, "elbow-step": 0.33, "early-blow": 0.03, "early-tap": 0.03, "slow-end": 1.0, "burst-in-shell": 0.16, "burst-rough-in-shell": 0.145, "burst-held-pierced": 0.07, "blip-in-shell": 0.055, "blip-hand-in-shell": 0.10, "hammer-in-shell": 0.02, "hammer-jump": 0.12, "hammer-start": 0.01, "hammer-spin": 13, "hidden-forearm": 0.5, "long-hidden": 0.13,
+  // A finger is about 0.16 thick. A hand that lies on a stone or holds one presses in up to half of that, and when he is
+  // interrupted halfway a little more. When he is stopped or starts back no hand may go through anything on its way.
+  "hand-in-stone": 0.145, "stopped-hand-in-stone": 0.11, "stumble-hand-in-stone": 0.115,
+  "hand-inside": 0.165, "stopped-hand-inside": 0.14, "stumble-hand-inside": 0.135,
+  "hand-in-held-stone": 0.175, "stopped-hand-in-held-stone": 0.17, "stumble-hand-in-held-stone": 0.17,
+  "hand-in-hammer": 0.17, "stopped-hand-in-hammer": 0.125, "stumble-hand-in-hammer": 0.14,
+  "left-in-hammer": 0.14, "stopped-left-in-hammer": 0.13, "stumble-left-in-hammer": 0.075,
+  "arm-in-arm": 0.17, "stopped-arm-in-arm": 0.16, "stumble-arm-in-arm": 0.135, "start-jerk": 0.029,
+  "uncrossing": 0.10, "cut-in-shell": 0.03, "cut-speed": 8, "flicker-tilt": 32,
   // One of 150 points is less than a pixel.
   "visible-swap": 0.01,
 ]
