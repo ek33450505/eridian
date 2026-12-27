@@ -12,7 +12,7 @@ The earlier voice interface (wake word, speech in/out, voice_guard) is archived 
 
 ## Rocky pane (mod)
 
-A Claude Code mod that draws an animated Rocky in a side pane for personal sessions (never work sessions). See [mods/rocky-buddy](mods/rocky-buddy/README.md). Install it with `/plugin install rocky-buddy --marketplace ek33450505/eridian`.
+A Claude Code mod that draws an animated Rocky in a side pane for personal sessions (never work sessions). See [mods/rocky-buddy](mods/rocky-buddy/README.md). On a Mac with Apple silicon and Apple's developer tools it compiles and runs a small helper program that draws him live, on by default (option `live`). Install it with `/plugin install rocky-buddy --marketplace ek33450505/eridian`.
 
 ## Install
 

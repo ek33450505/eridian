@@ -1,7 +1,7 @@
 {
   "name": "rocky-buddy",
   "version": "0.2.0",
-  "description": "Rocky, an animated helper in a side pane (personal sessions only)",
+  "description": "Rocky, an animated helper in a side pane (personal sessions only). On Apple silicon Macs he compiles and runs a small program to draw himself; the option live turns that off",
   "author": { "name": "ek33450505" },
   "license": "Apache-2.0",
   "repository": "https://github.com/ek33450505/eridian",
