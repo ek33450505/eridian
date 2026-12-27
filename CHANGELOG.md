@@ -4,7 +4,13 @@ All notable changes to eridian (named undertone before 2026-11-05) are documente
 
 ## [Unreleased]
 
+### Added
+- `mods/rocky-buddy` 0.2.0: a live Rocky. On a Mac with Apple silicon and Apple's developer tools, the first open pane compiles a small helper (Swift and Metal) from the plugin's own sources and runs it while the pane is open: a rock creature made from CC0 rock scans, path traced in real time at up to 30 frames a second. He is on by default; set the option `live` to false and nothing is compiled or run. Everywhere else, and until the first live frame, the built-in pictures stay. Files, power use and removal are described in the mod's README.
+- `mods/rocky-buddy`: the stone. Stone on his back means finished, busy hands mean working, both hands open and empty mean he needs you. `/rocky` explains these, and a short notice does so once. Crossed arms mean stopped (see the mod's README).
+
 ### Changed
+- `mods/rocky-buddy`: the bubble says whose turn it is: `ready: ask me`, `need you: ...`, `failed: your turn`, `stopped: your turn`, `done done done`. A working line stays until the turn ends, a long command says how long it has run, and several older lines are shorter. "Good" for a command is said only if he can read the command in full, and not for a test run whose output says that nothing ran.
+- `mods/rocky-buddy`: reduced motion (Claude Code's setting or the Mac's) shows one still picture for each mood.
 - `mods/rocky-buddy` 0.1.1: the guidance for `rocky_mood` (real moments only, at most once per turn, never on routine steps, never secrets, paths or command text) now lives in the tool's own description, and the mod adds no system prompt section. Claude Code's built-in security plugin, `cc-plugin-sec-default`, passes `prompt.compose` over every installed plugin, so the section never reached the model. For the same reason the compaction line (`brain small now`) appears only where the mod is seated in the `append` tier; the README says so.
 
 ## [0.3.0] - 2026-11-24

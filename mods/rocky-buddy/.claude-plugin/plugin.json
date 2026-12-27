@@ -1,7 +1,7 @@
 {
   "name": "rocky-buddy",
-  "version": "0.1.1",
-  "description": "Rocky, an animated helper in a side pane (personal sessions only)",
+  "version": "0.2.0",
+  "description": "Rocky, an animated helper in a side pane (personal sessions only). On Apple silicon Macs he compiles and runs a small program to draw himself; the option live turns that off",
   "author": { "name": "ek33450505" },
   "license": "Apache-2.0",
   "repository": "https://github.com/ek33450505/eridian",
@@ -18,6 +18,12 @@
       "title": "Work projects folder",
       "description": "Rocky never appears in sessions inside this folder, even if it is also inside the personal folder.",
       "default": "~/Projects/work"
+    },
+    "live": {
+      "type": "boolean",
+      "title": "Live Rocky",
+      "description": "Draw Rocky live (Apple silicon Macs with Apple's developer tools). This compiles a small program from the plugin's sources on your Mac, once per version, and runs it while the pane is open. Off: the helper is neither compiled nor run, and the built-in pictures are used.",
+      "default": true
     }
   }
 }
