@@ -1676,6 +1676,101 @@ for (i, step) in all(fetches.count, { i -> Float in
   note("elbow-step", step, "\(fetch.work) s of edit, \(fetch.wait) s of \(fetch.cheer), then \(fetch.next)")
 }
 
+/// The same moods for another while: how deep an upper arm or a forearm gets into his shell in the last one, the longest
+/// step of an elbow within 1/30 s, and how far up his left hand gets: 1 is the upper edge of the picture.
+func ending(_ start: Watch, _ script: [(mood: Mood, seconds: Float)]) -> (depth: Float, step: Float, top: Float) {
+  var rig = start.rig
+  for (mood, seconds) in script.dropLast() {
+    rig.setMood(mood)
+    rig.advance(steps: Int((seconds * 120).rounded()))
+  }
+  rig.setMood(script.last!.mood)
+  let elbow = { (parts: [Part], arm: Int) in
+    parts[1 + 9 * arm].position + parts[1 + 9 * arm].rotation.columns.1 * stoneHalfSizes[parts[1 + 9 * arm].mesh].y * elbowEnd
+  }
+  var (depth, step, top, last) = (Float(0), Float(0), Float(-9), rig.parts())
+  for _ in 0..<Int(script.last!.seconds * 30) {
+    rig.advance(steps: 4)
+    let parts = rig.parts()
+    step = max(step, distance(elbow(parts, 0), elbow(last, 0)), distance(elbow(parts, 1), elbow(last, 1)))
+    let shell = ShellSpace(position: parts[0].position, rotation: parts[0].rotation)
+    for part in [parts[1], parts[2], parts[10], parts[11]] {
+      let (half, axes) = (stoneHalfSizes[part.mesh], part.rotation.columns)
+      for slice in stride(from: part.mesh < MeshSlot.lowerLimb ? Float(0.1) : -0.9, through: 0.91, by: 0.2) {
+        depth = max(depth, shell.depth(of: part.position + axes.1 * half.y * slice, across: (axes.0 * half.x, axes.2 * half.z)))
+      }
+    }
+    for part in parts[12..<19] {
+      for point in limbPoints[part.mesh]! {
+        let v = part.position + part.rotation * point - Camera.eye
+        top = max(top, dot(v, Camera.up) / dot(v, Camera.forward) / tan(Camera.fieldOfView / 2))
+      }
+    }
+    last = parts
+  }
+  return (depth, step, top)
+}
+// He has just shown that he waits, and before the hands are down again he is worried: a hand far out in front of him does
+// not pull its elbow through the shell.
+let raised: [(stage: Int, wait: Float, between: Mood, seconds: Float)] = [0, 3].flatMap { stage in
+  [Float(1), 1.6, 4].flatMap { wait in
+    moods.filter { $0 != .waiting && $0 != .worry }.flatMap { mood in (1...11).map { (stage, wait, mood, 0.1 * Float($0)) } }
+  }
+}
+for (plan, end) in zip(raised, all(raised.count) { i in
+  ending(stages[raised[i].stage], [(.idle, 2), (.waiting, raised[i].wait), (raised[i].between, raised[i].seconds), (.worry, 1.5)])
+}) {
+  let what = "stage \(plan.stage), \(plan.wait) s of waiting, \(plan.seconds) s of \(plan.between), then worry"
+  note("lowered-in-shell", end.depth, what)
+}
+// A small stone that he has turned lies far back on his shell, and so does the hand that has just put it there. When the
+// next mood lets him crouch or rise below it, it comes off his shell first.
+let releases: [(stage: Int, work: Float, cheer: Mood, wait: Float, worry: Float, next: Mood)] = [1, 2].flatMap { stage in
+  [Float(0.8), 1.4, 2.2, 3].flatMap { work in
+    [Mood.done, .happy].flatMap { cheer in
+      [Float(0.6), 1, 1.5, 2, 2.5].flatMap { wait in
+        [(Float(0), Mood.worry), (0, .nod), (0.6, .done), (1.1, .done), (0.6, .nod), (1.1, .nod)].map {
+          (stage, work, cheer, wait, $0.0, $0.1)
+        }
+      }
+    }
+  }
+}
+for (plan, end) in zip(releases, all(releases.count) { i in
+  let plan = releases[i]
+  return ending(
+    stages[plan.stage],
+    [(.idle, 1), (.edit, plan.work), (plan.cheer, plan.wait), (.worry, plan.worry), (plan.next, 2.5)].filter { $0.1 > 0 })
+}) {
+  let what = "stage \(plan.stage), \(plan.work) s of edit, \(plan.wait) s of \(plan.cheer), \(plan.worry) s of worry, then \(plan.next)"
+  note("released-in-shell", end.depth, what)
+  note("released-elbow", end.step, what)
+}
+// The hand that carries a stone over his shell for good news stays in the picture, also when he shows a star again, and
+// so does the empty one that goes from there to where he waits.
+typealias Script = [(mood: Mood, seconds: Float)]
+let fromWork: [Script] = [Mood.idle, .read, .edit, .run, .waiting].flatMap { mood in
+  [Float(0.4), 1.7, 3, 4.2].map { [(mood, $0), (.happy, 6)] }
+}
+let again: [Script] = [Mood.stumble, .thinking, .edit, .worry].flatMap { mood in
+  [Float(0.1), 0.6, 1.6, 2.5].flatMap { wait in
+    [(Mood.happy, Float(7)), (.happy, 3.3), (.happy, 3.8), (.done, 4.5)].map { [$0, (mood, wait), (.happy, 5)] }
+  }
+}
+let toWaiting: [Script] = [Mood.done, .happy].flatMap { cheer in
+  [Float(0.5), 1.1, 2, 2.6].flatMap { wait in
+    [(Mood.worry, Float(0.8)), (.worry, 1.2), (.worry, 1.6), (.stopped, 0.6), (.stopped, 0.9)].map {
+      [(.edit, 2.6), (cheer, wait), $0, (.waiting, 2)]
+    }
+  }
+}
+let carries = stages.indices.flatMap { stage in
+  (fromWork + (stage < 3 ? [] : again) + toWaiting).map { (stage: stage, script: $0) }
+}
+for (plan, end) in zip(carries, all(carries.count) { ending(stages[carries[$0].stage], carries[$0].script) }) {
+  note("hand-above", end.top, "stage \(plan.stage), " + plan.script.map { "\($0.mood) \($0.seconds) s" }.joined(separator: ", "))
+}
+
 /// How far out the points of a part are: 1 is the edge of a picture 384 to 340. Sideways, and at the lower edge.
 func edges(_ part: Part) -> (side: Float, down: Float) {
   var (side, down): (Float, Float) = (0, -9)
@@ -2620,6 +2715,8 @@ let limits: [String: Float] = [
   "left-in-hammer": 0.14, "stopped-left-in-hammer": 0.13, "stumble-left-in-hammer": 0.075,
   "arm-in-arm": 0.17, "stopped-arm-in-arm": 0.16, "stumble-arm-in-arm": 0.135, "start-jerk": 0.029,
   "uncrossing": 0.10, "cut-in-shell": 0.03, "cut-speed": 8, "flicker-tilt": 32,
+  // Out of the short moods the arms come down past the shell, no deeper than a limb ever is there.
+  "lowered-in-shell": 0.215, "released-in-shell": 0.215, "released-elbow": 0.33, "hand-above": 1,
   // One of 150 points is less than a pixel.
   "visible-swap": 0.01,
 ]

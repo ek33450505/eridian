@@ -1173,7 +1173,9 @@ struct Rig {
     } else if case .settingUp = errand {
       // He makes himself level and a little lower for it, but first he stands tall when he is proud of it.
       let proud = mood == .happy ? smoothstep(0.03, 0.12, clearance.position) : 0
-      target.y += mix(-0.06, 0.02, proud)
+      // Lower with the stones his hand is highest on: at his full height it would leave the picture above the shell.
+      let isStar = mood == .happy && stage >= Rig.fullCheerStage
+      target.y += isStar ? mix(-0.18, -0.10, proud) : mix(-0.06, stage == 1 ? -0.02 : 0.02, proud)
       target.pitch -= 0.06 * proud
       target.roll += 0.04
     }
@@ -1759,7 +1761,9 @@ struct Rig {
       if let grip = stoneGrip {
         // One that he has not lifted off his shell yet rises softly.
         // Good news: he holds it up there for a moment first.
-        let isProud = mood == .happy && cheer == .proud && proudTime < Rig.proudStop && stoneSeat == 0
+        // As long as a star still turns the hand is high enough.
+        let isTurning = stage >= Rig.fullCheerStage && abs(remainder(turned, 2 * .pi)) > 0.1
+        let isProud = mood == .happy && cheer == .proud && proudTime < Rig.proudStop && stoneSeat == 0 && !isTurning
         if isProud && limbs[1].goal == .perch && limbs[1].hasArrived { proudTime += dt }
         if isProud || clearance.position > 0.021 {
           clearance.pull(to: isProud ? Rig.proudHeight : 0.02, frequency: 11, damping: 1, dt: dt)
@@ -2399,13 +2403,20 @@ struct Rig {
       if ![.look, .low, .hanging].contains(goal) { trip.overshoot = min(0.05, 0.05 * way) }
     }
     let isCrouching = body.y.position < Rig.standHeight - 0.25
-    let isHighUp = from.y > (stoneGrip == nil ? 1.7 : body.y.position + 0.45)
+    // In a crouch the top of his shell is lower than that.
+    let isHighUp = from.y > (stoneGrip == nil ? min(1.7, body.y.position + 0.55) : body.y.position + 0.45)
     if i == 1 && isAboveShell && isHighUp && goal != .perch && goal != .behind {
       // Forward off his shell first, and only then down: close to the shoulder the arm would fold into the shell.
       trip.sideways = 0...0.55
       trip.lift = max(trip.lift, stoneGrip == nil ? 0.20 : 0.30)
-      // Out of a crouch his shell comes up below the stone.
-      if isCrouching && stoneGrip != nil { trip.lift += Rig.standHeight - body.y.position }
+      // Out of a crouch his shell comes up below the stone, and below the empty hand too.
+      let isRising = isCrouching || stoneGrip == nil && (mood == .nod || body.y.velocity > 0.3)
+      // Not for a hand that stays up: it would leave the picture.
+      if isRising && goal != .raised && (stoneGrip != nil || mood != .worry && mood != .stopped) {
+        trip.lift += max(0, Rig.standHeight - body.y.position)
+      }
+      // For a nod he stands taller still.
+      if stoneGrip == nil && mood == .nod { trip.lift += clamp(2.2 - from.y, 0, 0.20) }
       trip.duration = max(trip.duration, mood == .stopped ? 0.98 : 1.05)
     }
     trip.bow = bow(of: i, for: goal, from: from)
@@ -2414,7 +2425,10 @@ struct Rig {
     if limb.isRaised && ![.sky, .raised, .perch, .behind, .fold, .recoil].contains(goal) && from.y > 1 {
       // In front of him, close to his body, and only then down: see `.sky`.
       trip.sideways = 0...0.48
-      trip.bow = Vec3(i == 0 ? -0.22 : 0.08, 0, clamp(1.40 - from.z, 0, 0.48))
+      // Into a crouch the hand may already be far out in front: straight back from there, and the elbow goes through the
+      // shell.
+      let least: Float = goal != .clutch ? 0 : i == 0 ? 0.30 : 0.48
+      trip.bow = Vec3(i == 0 ? -0.22 : 0.08, 0, max(least, clamp(1.40 - from.z, 0, 0.48)))
       trip.duration = max(trip.duration, 0.92)
     }
     if limb.goal == .fold && goal != .fold {
