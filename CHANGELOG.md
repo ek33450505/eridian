@@ -5,7 +5,7 @@ All notable changes to eridian (named undertone before 2026-11-05) are documente
 ## [Unreleased]
 
 ### Added
-- `mods/rocky-buddy`: a live Rocky. On a Mac with Apple silicon and Apple's developer tools, the first open pane compiles a small helper (Swift and Metal) from the plugin's own sources and runs it while the pane is open: a rock creature made from CC0 rock scans, path traced in real time at up to 30 frames a second. He is on by default; set the option `live` to false and nothing is compiled or run. Everywhere else, and until the first live frame, the built-in pictures stay. Files, power use and removal are described in the mod's README.
+- `mods/rocky-buddy` 0.2.0: a live Rocky. On a Mac with Apple silicon and Apple's developer tools, the first open pane compiles a small helper (Swift and Metal) from the plugin's own sources and runs it while the pane is open: a rock creature made from CC0 rock scans, path traced in real time at up to 30 frames a second. He is on by default; set the option `live` to false and nothing is compiled or run. Everywhere else, and until the first live frame, the built-in pictures stay. Files, power use and removal are described in the mod's README.
 - `mods/rocky-buddy`: the stone. Stone on his back means finished, busy hands mean working, both hands open and empty mean he needs you, crossed arms mean stopped. `/rocky` explains it, and a short notice does so once.
 
 ### Changed
